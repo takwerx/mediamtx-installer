@@ -274,9 +274,297 @@ yaml = YAML()
 yaml.preserve_quotes = True
 yaml.default_flow_style = False
 
+# --- Settings file (ops #1501) -------------------------------------------------------------
+# Four settings live in /etc/mediamtxmanager/config, a file no update or installer run replaces:
+#   WEB_IP            the address the web editor listens on (default: every address)
+#   WEB_PORT          the port it listens on (default 5000)
+#   CONFIG_FILE       the MediaMTX configuration file it edits
+#   BACKUP_DIRECTORY  where it keeps copies of that file
+# Before this, they were fixed lines in this file, and a customer who edited them by hand lost the
+# edit at the next update. Nothing here changes what a box does: with no file, or no value, the
+# defaults below apply, and the first start after an update copies a hand edit from the previous
+# editor file into the settings file (see settings_from_previous_editor).
+#
+# infra-TAK finds this editor's listen line, its port and its start-up markers by TEXT and rewrites
+# them (the port in the listen line, the listen host, the MediaMTX API port, the markers it adds). So
+# none of those strings may be written anywhere else in this file; tests/test_settings_file_ops1501.py
+# counts them. That is why the infra-TAK marker for a patched port is built in two pieces below.
+SETTINGS_FILE = '/etc/mediamtxmanager/config'
+SETTINGS_KEYS = ('WEB_IP', 'WEB_PORT', 'CONFIG_FILE', 'BACKUP_DIRECTORY')
+DEFAULT_WEB_IP = '0.0.0.0'
+DEFAULT_WEB_PORT = 5000
+DEFAULT_CONFIG_FILE = '/usr/local/etc/mediamtx.yml'
+DEFAULT_BACKUP_DIR = '/usr/local/etc/mediamtx_backups'
+EDITOR_LIVE_FILE = '/opt/mediamtx-webeditor/mediamtx_config_editor.py'
+# An editor file that already reads the settings file contains this text.
+SETTINGS_SUPPORT_MARK = '/etc/mediamtxmanager/config'
+# infra-TAK takes the port from its unit instead of the listen line; a line it has patched holds this.
+INFRA_PORT_FROM_UNIT = 'os.environ' + '.get("PO' + 'RT"'
+
+
+def parse_settings_text(text):
+    """NAME=value lines of the settings file -> ({name: value}, [problem sentences]).
+
+    Blank lines and lines that start with # are ignored. A value may be in quotes. The last line
+    for a name wins. A name this editor does not know is reported and ignored.
+    """
+    values, problems = {}, []
+    for number, raw in enumerate(text.splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith('#'):
+            continue
+        name, sep, value = line.partition('=')
+        name, value = name.strip(), value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
+            value = value[1:-1]
+        if not sep or name not in SETTINGS_KEYS:
+            problems.append(f'line {number} ("{line[:40]}") is not a setting this editor knows. It is ignored.')
+            continue
+        if value:
+            values[name] = value
+    return values, problems
+
+
+def validate_settings(values):
+    """Raw values -> ({name: value this editor can use}, [problem sentences]).
+
+    A bad WEB_IP makes the editor listen on this server only (127.0.0.1): never on every address.
+    A bad WEB_PORT, CONFIG_FILE or BACKUP_DIRECTORY is ignored, so the default applies.
+    """
+    good, problems = {}, []
+    ip = values.get('WEB_IP')
+    if ip == 'localhost':
+        ip = '127.0.0.1'
+    if ip is not None:
+        try:
+            good['WEB_IP'] = str(ipaddress.ip_address(ip))
+        except ValueError:
+            good['WEB_IP'] = '127.0.0.1'
+            problems.append(f'WEB_IP "{ip}" is not an IP address. The web editor listens on 127.0.0.1 '
+                            '(this server only) until it is fixed.')
+    port = values.get('WEB_PORT')
+    if port is not None:
+        if port.isdigit() and 1 <= int(port) <= 65535:
+            good['WEB_PORT'] = str(int(port))
+        else:
+            problems.append(f'WEB_PORT "{port}" is not a port number (1 to 65535). The default, '
+                            f'{DEFAULT_WEB_PORT}, is used.')
+    for name in ('CONFIG_FILE', 'BACKUP_DIRECTORY'):
+        path = values.get(name)
+        if path is None:
+            continue
+        if path.startswith('/') and not any(c in path for c in '\x00\r\n'):
+            good[name] = path
+        else:
+            problems.append(f'{name} "{path[:60]}" is not a full path (it must start with /). The default is used.')
+    return good, problems
+
+
+def read_settings(path=None):
+    """The settings file -> ({name: value}, [problem sentences]). A missing file is not a problem.
+
+    A file that is there but cannot be read leaves the editor on 127.0.0.1: when the address cannot be
+    known, it is not opened to every address.
+    """
+    path = path or SETTINGS_FILE
+    try:
+        with open(path, 'r', encoding='utf-8') as f:
+            text = f.read()
+    except (FileNotFoundError, NotADirectoryError):
+        return {}, []
+    except (OSError, UnicodeDecodeError) as e:
+        return {'WEB_IP': '127.0.0.1'}, [f'{path} could not be read ({e.__class__.__name__}). The web editor '
+                                         'listens on 127.0.0.1 (this server only) until that is fixed.']
+    values, problems = parse_settings_text(text)
+    good, more = validate_settings(values)
+    return good, problems + more
+
+
+def carry_settings_into_old_build(text, settings):
+    """Text of an editor file that does not read the settings file -> (new text, carried, left).
+
+    For each setting this box has, the matching fixed line of that file is changed, but only when the
+    line still holds the standard value (a hand-edited line is the customer's own and stays).
+    `carried` and `left` list setting names: changed, and not changed because its line is not standard.
+    """
+    spans, carried, left = [], [], []
+
+    def want(name, value, match, group, standard, settable=True):
+        if not value or (match and match.group(group) == value):
+            return
+        if match and settable and match.group(group) == standard:
+            spans.append((match.start(group), match.end(group), value))
+            carried.append(name)
+        elif not match or match.group(group) != value:
+            left.append(name)
+
+    run = _RUN_LINE_RE.search(text)
+    if INFRA_PORT_FROM_UNIT in text:
+        run = None      # infra-TAK's patched line: its address comes from infra-TAK, not from this file
+    want('WEB_IP', settings.get('WEB_IP'), run, 2, DEFAULT_WEB_IP)
+    want('WEB_PORT', settings.get('WEB_PORT'), run, 3, str(DEFAULT_WEB_PORT))
+    want('CONFIG_FILE', settings.get('CONFIG_FILE'), _CONFIG_LINE_RE.search(text), 2, DEFAULT_CONFIG_FILE)
+    want('BACKUP_DIRECTORY', settings.get('BACKUP_DIRECTORY'), _BACKUP_LINE_RE.search(text), 2, DEFAULT_BACKUP_DIR)
+    for start, end, value in sorted(spans, reverse=True):
+        text = text[:start] + value + text[end:]
+    return text, carried, left
+
+
+_RUN_LINE_RE = re.compile(r"^[ \t]*app\.run\(\s*host\s*=\s*(['\"])([^'\"\n]*)\1\s*,\s*port\s*=\s*(\d+)\s*[,)]", re.M)
+_CONFIG_LINE_RE = re.compile(r"^CONFIG_FILE[ \t]*=[ \t]*(['\"])([^'\"\n]+)\1[ \t]*(?:#.*)?$", re.M)
+_BACKUP_LINE_RE = re.compile(r"^BACKUP_DIR[ \t]*=[ \t]*(['\"])([^'\"\n]+)\1[ \t]*(?:#.*)?$", re.M)
+
+
+def settings_from_previous_editor(text):
+    """Hand edits in the text of an earlier editor file -> {name: value} for the settings file.
+
+    Only values that differ from the defaults are returned, so a box nobody edited gets no settings.
+    A file that already reads the settings file has nothing to give. A listen line that takes its port
+    from the unit (infra-TAK) is not read: infra-TAK sets that address itself.
+    """
+    found = {}
+    if SETTINGS_SUPPORT_MARK in text:
+        return found
+    m = _CONFIG_LINE_RE.search(text)
+    if m and m.group(2) != DEFAULT_CONFIG_FILE:
+        found['CONFIG_FILE'] = m.group(2)
+    m = _BACKUP_LINE_RE.search(text)
+    if m and m.group(2) != DEFAULT_BACKUP_DIR:
+        found['BACKUP_DIRECTORY'] = m.group(2)
+    if INFRA_PORT_FROM_UNIT not in text:
+        m = _RUN_LINE_RE.search(text)
+        if m:
+            if m.group(2) != DEFAULT_WEB_IP:
+                found['WEB_IP'] = m.group(2)
+            if int(m.group(3)) != DEFAULT_WEB_PORT:
+                found['WEB_PORT'] = m.group(3)
+    return found
+
+
+SETTINGS_TEMPLATE = """# MediaMTX web editor settings.
+# The web editor reads this file each time it starts. Updates and the installer never change it.
+# One setting per line: NAME=value. No spaces around =, and no comment after a value.
+# After a change, run: sudo systemctl restart mediamtx-webeditor
+#
+# WEB_IP: the address the web editor listens on.
+#   {default_ip} = every address on this server (the default).
+#   A private address, such as a VPN address (10.8.0.1, for example) = only that network.
+#   127.0.0.1 = this server only (use this with Caddy on the same server).
+#   If Caddy runs here, keep 127.0.0.1 or {default_ip}: Caddy sends visitors to localhost.
+# WEB_PORT: the port the web editor listens on (default {default_port}).
+# CONFIG_FILE: the MediaMTX configuration file the editor edits.
+# BACKUP_DIRECTORY: the folder where the editor keeps copies of that file.
+{lines}"""
+
+
+def settings_file_text(saved):
+    """The text of a new settings file: the values in `saved` are set, the others show their default."""
+    defaults = {'WEB_IP': DEFAULT_WEB_IP, 'WEB_PORT': str(DEFAULT_WEB_PORT),
+                'CONFIG_FILE': DEFAULT_CONFIG_FILE, 'BACKUP_DIRECTORY': DEFAULT_BACKUP_DIR}
+    lines = ''
+    if saved:
+        lines += ('# Saved from the previous web editor file when this version first started '
+                  f'({datetime.now().strftime("%Y-%m-%d %H:%M")}).\n')
+    for name in SETTINGS_KEYS:
+        lines += (f'{name}={saved[name]}\n' if name in saved else f'#{name}={defaults[name]}\n')
+    return SETTINGS_TEMPLATE.format(default_ip=DEFAULT_WEB_IP, default_port=DEFAULT_WEB_PORT, lines=lines)
+
+
+def ensure_settings_file(settings_path=None, live_file=None):
+    """First start with this version: make the settings file, keeping what the box does now.
+
+    Does nothing when the file exists. Otherwise it reads the newest .backup_* copy of the editor file
+    (an update, a re-run of the installer and a rollback all leave the file they replaced there), takes
+    the hand edits from it, and writes the file. Returns the values it found, saved or not: when
+    /etc cannot be written the caller still uses them for this start, and the warning says what to do.
+    """
+    settings_path = settings_path or SETTINGS_FILE
+    live_file = live_file or EDITOR_LIVE_FILE
+    if os.path.lexists(settings_path):
+        return {}, []
+    found, notes = {}, []
+    backups = sorted(glob.glob(live_file + '.backup_*'))
+    if backups:
+        try:
+            with open(backups[-1], 'r', encoding='utf-8', errors='replace') as f:
+                found = settings_from_previous_editor(f.read())
+            if found:
+                notes.append('kept from the previous web editor file (' + os.path.basename(backups[-1]) + '): '
+                             + ', '.join(f'{k}={v}' for k, v in sorted(found.items())))
+        except OSError as e:
+            notes.append(f'could not read {backups[-1]} ({e.__class__.__name__}); nothing was kept from it')
+    try:
+        os.makedirs(os.path.dirname(settings_path), mode=0o755, exist_ok=True)
+        tmp = settings_path + '.new'
+        with open(tmp, 'w', encoding='utf-8') as f:
+            f.write(settings_file_text(found))
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, settings_path)
+        notes.append(f'wrote {settings_path}')
+    except OSError as e:
+        if found:
+            notes.append(f'WARNING: could not save {settings_path} ({e.__class__.__name__}). The values above are '
+                         'used for this start only. To keep them, create that file as root with these lines.')
+        else:
+            notes.append(f'could not write {settings_path} ({e.__class__.__name__}); the defaults apply')
+    return found, notes
+
+
+_FIRST_START_VALUES = {}
+if __name__ == '__main__':
+    # Only when the editor itself starts (the service): importing this file for a test or a check
+    # reads the settings and never writes /etc.
+    try:
+        _FIRST_START_VALUES, _first_start_notes = ensure_settings_file()
+        for _note in _first_start_notes:
+            print('Settings file: ' + _note, flush=True)
+    except Exception as _e:
+        print(f'WARNING: settings file: {_e.__class__.__name__}: {_e}', flush=True)
+
+WEB_SETTINGS, _SETTINGS_PROBLEMS = read_settings()
+# Values taken from the previous file that could not be saved still apply for this start.
+_unsaved, _unsaved_problems = validate_settings(_FIRST_START_VALUES)
+for _name, _value in _unsaved.items():
+    WEB_SETTINGS.setdefault(_name, _value)
+if not os.path.lexists(SETTINGS_FILE):
+    _SETTINGS_PROBLEMS = _SETTINGS_PROBLEMS + _unsaved_problems
+for _problem in _SETTINGS_PROBLEMS:
+    print(f'WARNING: {SETTINGS_FILE}: {_problem}', flush=True)
+
+# Where the web editor listens (set to what it really uses when it starts, see install_listen_override).
+LISTEN = {'host': WEB_SETTINGS.get('WEB_IP', DEFAULT_WEB_IP), 'port': int(WEB_SETTINGS.get('WEB_PORT', DEFAULT_WEB_PORT))}
+
+
+def install_listen_override(flask_app, settings=None):
+    """Make WEB_IP and WEB_PORT of the settings file the address the web editor listens on.
+
+    The listen call at the end of this file keeps its fixed text on purpose: infra-TAK changes that
+    text, so it must not move. This wraps the app's run method instead. A value in the settings file
+    replaces the call's own; a value that is not in the file leaves the call's own (so infra-TAK's
+    address and a box with no settings keep working as before). Prints the address it really uses.
+    """
+    settings = WEB_SETTINGS if settings is None else settings
+    original = flask_app.run
+
+    def run_with_settings(*args, **kwargs):
+        if settings.get('WEB_IP'):
+            kwargs['host'] = settings['WEB_IP']
+        if settings.get('WEB_PORT'):
+            kwargs['port'] = int(settings['WEB_PORT'])
+        if kwargs.get('host'):
+            LISTEN['host'] = kwargs['host']
+        if kwargs.get('port'):
+            LISTEN['port'] = int(kwargs['port'])
+        print(f"Starting web server on http://{LISTEN['host']}:{LISTEN['port']}", flush=True)
+        return original(*args, **kwargs)
+
+    flask_app.run = run_with_settings
+    return flask_app
+
+
 # Configuration
-CONFIG_FILE = '/usr/local/etc/mediamtx.yml'
-BACKUP_DIR = '/usr/local/etc/mediamtx_backups'
+CONFIG_FILE = WEB_SETTINGS.get('CONFIG_FILE', DEFAULT_CONFIG_FILE)
+BACKUP_DIR = WEB_SETTINGS.get('BACKUP_DIRECTORY', DEFAULT_BACKUP_DIR)
 SERVICE_NAME = 'mediamtx'
 AUTH_FILE = '/opt/mediamtx-webeditor/.auth/credentials'
 GROUP_METADATA_FILE = '/opt/mediamtx-webeditor/group_names.json'
@@ -1107,7 +1395,8 @@ def get_console_base_url():
     domain = get_streaming_domain().get('domain')
     if domain:
         return f'https://{domain}'
-    return f'http://{_local_ip()}:5000'
+    host = LISTEN['host'] if LISTEN['host'] not in ('0.0.0.0', '::', '') else _local_ip()
+    return f"http://{host}:{LISTEN['port']}"
 
 def console_url(path=''):
     """Absolute link to a page on this console, built from get_console_base_url()."""
@@ -14222,10 +14511,38 @@ def rollback_webeditor():
         except Exception:
             pass
         
+        # A version from before the settings file (ops #1501) has the listen address, port, config path and
+        # backup folder as fixed lines. Write this box's settings into those lines, so the rollback does
+        # not move the editor to another address.
+        settings_carried, settings_left = [], []
+        restored_text = None
+        try:
+            with open(backup_path, 'r', encoding='utf-8', errors='replace') as f:
+                backup_text = f.read()
+            if SETTINGS_SUPPORT_MARK not in backup_text and WEB_SETTINGS:
+                restored_text, settings_carried, settings_left = carry_settings_into_old_build(backup_text, WEB_SETTINGS)
+        except OSError:
+            restored_text = None
+
         # Restore backup
-        shutil.copy2(backup_path, webeditor_file)
-        os.chmod(webeditor_file, 0o644)
-        
+        if restored_text is not None and settings_carried:
+            restore_tmp = webeditor_file + '.new'
+            try:
+                with open(restore_tmp, 'w', encoding='utf-8') as f:
+                    f.write(restored_text)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.chmod(restore_tmp, 0o644)
+                os.replace(restore_tmp, webeditor_file)
+            finally:
+                try:
+                    os.remove(restore_tmp)
+                except OSError:
+                    pass
+        else:
+            shutil.copy2(backup_path, webeditor_file)
+            os.chmod(webeditor_file, 0o644)
+
         # Restart onto the restored file (after the response goes out)
         restarted = schedule_editor_self_restart()
 
@@ -14236,11 +14553,25 @@ def rollback_webeditor():
             'restarted': restarted,
             'passwords_reset': passwords_reset
         }
+        notices = []
         if passwords_reset:
             result['password_file'] = INITIAL_PASSWORD_FILE
-            result['notice'] = ('That version is older than password hashing, so every account got a new password: '
-                                + ', '.join(passwords_reset) + '. A server admin reads them as root in '
-                                + INITIAL_PASSWORD_FILE + '. Update again later to store them hashed.')
+            notices.append('That version is older than password hashing, so every account got a new password: '
+                           + ', '.join(passwords_reset) + '. A server admin reads them as root in '
+                           + INITIAL_PASSWORD_FILE + '. Update again later to store them hashed.')
+        if settings_carried or settings_left:
+            result['settings_carried'] = settings_carried
+            result['settings_not_carried'] = settings_left
+        if settings_carried:
+            notices.append('That version does not read ' + SETTINGS_FILE + ', so these settings were written into its '
+                           'file: ' + ', '.join(settings_carried) + '. Updating again later reads them from '
+                           + SETTINGS_FILE + ' again.')
+        if settings_left:
+            notices.append('These settings in ' + SETTINGS_FILE + ' could not be written into that version, because '
+                           'its lines are not the standard ones: ' + ', '.join(settings_left) + '. It uses what its '
+                           'own file says.')
+        if notices:
+            result['notice'] = ' '.join(notices)
         return jsonify(result)
     except Exception as e:
         return jsonify({'success': False, 'error': str(e)}), 500
@@ -14268,6 +14599,7 @@ KNOWN_PORTS = {
     '8000/udp': ('RTP', False),
     '8001/udp': ('RTCP', False),
 }
+KNOWN_PORTS[f"{LISTEN['port']}/tcp"] = ('Web Editor', True)   # WEB_PORT of the settings file (ops #1501)
 
 def get_ssh_port():
     """Detect current SSH port"""
@@ -16346,7 +16678,7 @@ def firewall_tool():
 def protected_firewall_ports():
     """Rules that are never closed from this console: SSH, web, the console itself
     and, when TAK Server is installed, its ports. Losing one locks the operator out."""
-    protected = {f'{get_ssh_port()}/tcp', '22/tcp', '80/tcp', '443/tcp', '5000/tcp'}
+    protected = {f'{get_ssh_port()}/tcp', '22/tcp', '80/tcp', '443/tcp', '5000/tcp', f"{LISTEN['port']}/tcp"}
     if os.path.exists('/opt/tak'):
         protected.update(['8089/tcp', '8443/tcp', '8446/tcp', '8444/tcp'])
     return protected
@@ -18193,8 +18525,7 @@ if __name__ == '__main__':
     print(f"Configuration file: {CONFIG_FILE}")
     print(f"Backup directory: {BACKUP_DIR}")
     print("")
-    print("Starting web server on http://0.0.0.0:5000")
-    print("Access from browser: http://<server-ip>:5000")
+    print(f"Settings file: {SETTINGS_FILE}" + ("" if os.path.exists(SETTINGS_FILE) else " (not found, defaults used)"))
     print("")
     print("Press Ctrl+C to stop")
     print("="*50)
@@ -18206,5 +18537,6 @@ if __name__ == '__main__':
     except Exception as e:
         print(f"Warning: Could not cap old share links: {e}")
 
+    install_listen_override(app)  # WEB_IP / WEB_PORT of the settings file win over the fixed line below (ops #1501)
     start_venv_refresh()  # rebuild the venv when its Python or packages are behind the pins (ops #1030, #1129)
     app.run(host='0.0.0.0', port=5000, debug=False)

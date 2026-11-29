@@ -132,6 +132,21 @@ Re-running an installer is how people update MediaMTX: the script fetches `relea
   v1.19.2 to v1.19.3 from the Versions page through the helper. Earlier editor builds failed there with `[Errno 13] Permission denied`.
 - ⚠️ The helper must stay root-owned and not writable by the editor user, or the sudoers rule becomes full root.
 
+### 3.3 infra-TAK edits the editor by text (ops #1501)
+- infra-TAK rewrites the editor file by string match, on deploy, in its Patch button and in `ensure_overlay.py` at every start
+  of the local editor. Each rewrite does nothing, with no error, when its text is not found. 📖 source-checked 2026-11-29 in infra-TAK `app.py`
+  (`MEDIAMTX_ENSURE_OVERLAY_SCRIPT`, `run_mediamtx_deploy`, the remote deploy, `_mediamtx_editor_refresh`):
+  - the first `port=5000`, only when `os.environ.get("PORT"` is nowhere in the file, becomes `port=int(os.environ.get("PORT", 5080))` (local) or `port=5080` (remote and Patch button);
+  - every `host='0.0.0.0'` and `host="0.0.0.0"` becomes `127.0.0.1` (local start and Patch button; the remote deploy leaves the host);
+  - every `9997` becomes `9898`;
+  - the overlay goes in after the first line with `app = Flask(`, else before the first line with `app.run(`;
+  - `_INFRATAK_SSE_HEARTBEAT` and `_MTX_PROBE_V2` are infra-TAK's "already patched" markers.
+- So the editor's last line, `app.run(host='0.0.0.0', port=5000, debug=False)`, stays exactly as it is, and no other line may hold those strings.
+  The settings file (`/etc/mediamtxmanager/config`, `WEB_IP` and `WEB_PORT`) overrides the listen call by wrapping it (`install_listen_override`),
+  and a test counts the strings (`tests/test_settings_file_ops1501.py`).
+- ⚠️ 📖 source-checked 2026-11-29, not run on a box: a remote MediaMTX host's unit has no `ensure_overlay` start step, so the editor's own Update
+  brings back `port=5000`; and infra-TAK's Patch button seds the remote host to `127.0.0.1`, which the console's Caddy cannot reach. Reported to the infra-TAK lead.
+
 ## 4. OS and packages
 
 - Supported installer: Ubuntu 22.04. Rocky/RHEL 9: the editor installs there and uses `dnf`, `firewalld` and SELinux
