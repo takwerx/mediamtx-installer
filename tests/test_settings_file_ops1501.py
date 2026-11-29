@@ -248,6 +248,11 @@ class ReadingAnEarlierEditor(BoxCase):
                                              "app.run(host='127.0.0.1', port=int(os.environ.get(\"PORT\", 5080)), debug=False)")
         self.assertEqual(self.m.settings_from_previous_editor(text), {})
 
+    def test_an_infra_tak_editor_keeps_only_the_paths(self):
+        text = self.box.old_editor(host='10.8.0.1', port=5055, config='/srv/mtx.yml', backup='/srv/b')
+        self.assertEqual(self.m.settings_from_previous_editor(text, managed=True),
+                         {'CONFIG_FILE': '/srv/mtx.yml', 'BACKUP_DIRECTORY': '/srv/b'})
+
     def test_a_listen_line_in_another_shape_gives_nothing_and_does_not_crash(self):
         text = self.box.old_editor().replace("app.run(host='0.0.0.0', port=5000, debug=False)",
                                              'app.run(host=HOST, port=PORT)')
@@ -313,6 +318,14 @@ class FirstStart(BoxCase):
         found, notes = self.m.ensure_settings_file(os.path.join(blocker, 'mediamtxmanager', 'config'), self.box.live)
         self.assertEqual(found, {'WEB_IP': '10.8.0.1'})
         self.assertTrue(any(n.startswith('WARNING') and 'WEB_IP=10.8.0.1' in ' '.join(notes) for n in notes), notes)
+
+    def test_an_infra_tak_editor_that_cannot_write_etc_says_nothing(self):
+        self.box.put_backup(self.box.old_editor(host='127.0.0.1', port=5080))
+        blocker = os.path.join(self.box.dir, 'etc-is-a-file')
+        write(blocker, 'x')
+        with mock.patch.dict(os.environ, {'MEDIAMTX_API_URL': 'http://127.0.0.1:9898'}):
+            found, notes = self.m.ensure_settings_file(os.path.join(blocker, 'mediamtxmanager', 'config'), self.box.live)
+        self.assertEqual((found, notes), ({}, []))
 
     def test_an_unreadable_backup_is_not_a_crash(self):
         path = self.box.put_backup('x')
@@ -386,6 +399,15 @@ class StartedEditor(BoxCase):
         self.assertEqual(calls[0]['host'], '127.0.0.1')
         self.assertIn('WARNING', out)
         self.assertIn('WEB_IP', out)
+
+    def test_an_infra_tak_unit_keeps_its_own_address_whatever_the_old_file_said(self):
+        # infra-TAK's start-up patch sets 127.0.0.1 and the unit's port; a copy of the old file must not pin them
+        self.box.put_backup(self.box.old_editor(host='127.0.0.1', port=5080))
+        patched = infra_tak_patch(read(EDITOR))
+        with mock.patch.dict(os.environ, {'MEDIAMTX_API_URL': 'http://127.0.0.1:9898', 'PORT': '5081'}):
+            _, calls, _ = self.box.start(patched)
+        self.assertEqual((calls[0]['host'], calls[0]['port']), ('127.0.0.1', 5081))
+        self.assertNotIn('WEB_PORT=', read(self.box.settings).replace('#WEB_PORT=', ''))
 
     def test_a_server_that_cannot_save_the_file_still_starts_on_the_old_address(self):
         self.box.put_backup(self.box.old_editor(host='10.8.0.1'))

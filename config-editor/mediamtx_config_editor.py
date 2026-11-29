@@ -415,12 +415,18 @@ _CONFIG_LINE_RE = re.compile(r"^CONFIG_FILE[ \t]*=[ \t]*(['\"])([^'\"\n]+)\1[ \t
 _BACKUP_LINE_RE = re.compile(r"^BACKUP_DIR[ \t]*=[ \t]*(['\"])([^'\"\n]+)\1[ \t]*(?:#.*)?$", re.M)
 
 
-def settings_from_previous_editor(text):
+def infra_tak_unit():
+    """True when this process was started by an infra-TAK unit: infra-TAK gives its editors the address of
+    MediaMTX's API in the environment, and a standalone install never does."""
+    return bool(os.environ.get('MEDIAMTX_API_URL'))
+
+
+def settings_from_previous_editor(text, managed=False):
     """Hand edits in the text of an earlier editor file -> {name: value} for the settings file.
 
     Only values that differ from the defaults are returned, so a box nobody edited gets no settings.
-    A file that already reads the settings file has nothing to give. A listen line that takes its port
-    from the unit (infra-TAK) is not read: infra-TAK sets that address itself.
+    A file that already reads the settings file has nothing to give. On an infra-TAK box (`managed`,
+    see infra_tak_unit) the address and port are infra-TAK's to set, so only the two paths are read.
     """
     found = {}
     if SETTINGS_SUPPORT_MARK in text:
@@ -431,7 +437,7 @@ def settings_from_previous_editor(text):
     m = _BACKUP_LINE_RE.search(text)
     if m and m.group(2) != DEFAULT_BACKUP_DIR:
         found['BACKUP_DIRECTORY'] = m.group(2)
-    if INFRA_PORT_FROM_UNIT not in text:
+    if not managed and INFRA_PORT_FROM_UNIT not in text:
         m = _RUN_LINE_RE.search(text)
         if m:
             if m.group(2) != DEFAULT_WEB_IP:
@@ -487,7 +493,7 @@ def ensure_settings_file(settings_path=None, live_file=None):
     if backups:
         try:
             with open(backups[-1], 'r', encoding='utf-8', errors='replace') as f:
-                found = settings_from_previous_editor(f.read())
+                found = settings_from_previous_editor(f.read(), managed=infra_tak_unit())
             if found:
                 notes.append('kept from the previous web editor file (' + os.path.basename(backups[-1]) + '): '
                              + ', '.join(f'{k}={v}' for k, v in sorted(found.items())))
@@ -505,8 +511,8 @@ def ensure_settings_file(settings_path=None, live_file=None):
         if found:
             notes.append(f'WARNING: could not save {settings_path} ({e.__class__.__name__}). The values above are '
                          'used for this start only. To keep them, create that file as root with these lines.')
-        else:
-            notes.append(f'could not write {settings_path} ({e.__class__.__name__}); the defaults apply')
+        # With nothing to keep, a server that cannot write /etc (an infra-TAK editor runs as its own user)
+        # has nothing to say: the defaults apply, as they did before this file existed.
     return found, notes
 
 
