@@ -1,6 +1,6 @@
 """The web editor's address, port, config path and backup folder survive an update (ops #1501).
 
-Mark Halliday edited the web editor's listen line by hand (his private VPN address instead of every
+A customer edited the web editor's listen line by hand (his private VPN address instead of every
 address). The next update replaced the whole editor file, the edit was gone, and the editor listened on
 every address again. Now four settings, WEB_IP, WEB_PORT, CONFIG_FILE and BACKUP_DIRECTORY, live in
 /etc/mediamtxmanager/config, a file no update or installer run replaces. On the first start after an
@@ -286,7 +286,7 @@ class FirstStart(BoxCase):
             self.assertIn('#%s=%s\n' % (name, default), text)
         self.assertEqual(stat.S_IMODE(os.stat(self.box.settings).st_mode), 0o644)
 
-    def test_marks_edit_is_kept(self):
+    def test_a_hand_edit_is_kept(self):
         self.box.put_backup(self.box.old_editor(host='10.8.0.1', config='/srv/mtx.yml', backup='/srv/b'))
         found, notes = self.ensure()
         self.assertEqual(found, {'WEB_IP': '10.8.0.1', 'CONFIG_FILE': '/srv/mtx.yml', 'BACKUP_DIRECTORY': '/srv/b'})
@@ -329,7 +329,7 @@ class FirstStart(BoxCase):
 # 4. The editor really starts on the saved address (the proof tests)
 # ---------------------------------------------------------------------------------------------
 class StartedEditor(BoxCase):
-    def test_marks_update_keeps_his_vpn_address(self):
+    def test_update_keeps_a_hand_edited_vpn_address(self):
         """Hand-edited listen line, update replaces the file, first start of the new file: still his address."""
         self.box.put_backup(self.box.old_editor(host='10.8.0.1'))
         mod, calls, out = self.box.start()
