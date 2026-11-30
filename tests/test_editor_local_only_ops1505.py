@@ -311,10 +311,12 @@ class ScriptsUseIt(unittest.TestCase):
     def test_the_script_still_parses(self):
         self.assertEqual(subprocess.run(['bash', '-n', UBUNTU]).returncode, 0)
 
-    def test_the_rocky_caddy_script_is_not_changed(self):
-        """It does not proxy the editor, so binding the editor to 127.0.0.1 there would lock the admin out."""
-        self.assertNotIn('editor_local_only', read(ROCKY))
-        self.assertNotIn('WEB_IP', read(ROCKY))
+    def test_the_rocky_script_moves_the_editor_only_together_with_its_proxy(self):
+        """Rocky got the move in ops #1510, in the same change that proxies the editor (tests/test_rocky_caddy_editor_ops1510.py).
+        Binding the editor to 127.0.0.1 without that proxy would lock the admin out."""
+        text = read(ROCKY)
+        self.assertIn('editor_local_only', text)
+        self.assertIn('reverse_proxy localhost:$EDITOR_PORT', text)
 
     def test_the_editor_installer_says_once_how_to_limit_port_5000(self):
         text = read(EDITOR_INSTALLER)

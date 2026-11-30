@@ -143,6 +143,168 @@ caddy_validate_or_restore() {
 }
 # <<< caddy_site_functions
 
+# >>> editor_local_only
+# Once HTTPS through Caddy works, the web editor has no reason to listen on every address, so this
+# moves it to 127.0.0.1 and closes port 5000 in firewalld (ops #1510; the Ubuntu script does the same
+# with ufw, ops #1505). It changes nothing on its own authority:
+#  - a WEB_IP the admin already set is kept (Caddy reaches the editor on localhost);
+#  - no settings file means an editor that does not read it yet (it is created at the first start of
+#    the current editor), so nothing is written;
+#  - HTTPS through Caddy must answer before and after, and the editor must really listen on 127.0.0.1:
+#    otherwise the line is taken out again and the firewall is left alone;
+#  - only the plain "5000/tcp" port of the public zone is removed, never a rich rule or a rule that
+#    names a source address.
+# It never returns an error to the caller: the Caddy setup is finished either way.
+EDITOR_SETTINGS="${EDITOR_SETTINGS:-/etc/mediamtxmanager/config}"
+EDITOR_UNIT_FILE="${EDITOR_UNIT_FILE:-/etc/systemd/system/mediamtx-webeditor.service}"
+EDITOR_LOCAL_MARK="# Set by the Caddy setup script: Caddy runs on this server, so the web editor listens here only."
+
+# editor_setting NAME: the last value of NAME in the settings file (comments and quotes ignored).
+editor_setting() {
+    [ -f "$EDITOR_SETTINGS" ] || return 0
+    awk -F= -v n="$1" '
+        /^[ \t]*#/ { next }
+        { k = $1; gsub(/[ \t]/, "", k) }
+        k == n { v = substr($0, index($0, "=") + 1); gsub(/["\047 \t\r]/, "", v); last = v }
+        END { print last }' "$EDITOR_SETTINGS"
+}
+
+# editor_port: the port the editor listens on (WEB_PORT in the settings file, else 5000).
+editor_port() {
+    local p
+    p=$(editor_setting WEB_PORT)
+    case "$p" in
+        ''|*[!0-9]*) echo 5000 ;;
+        *) echo "$p" ;;
+    esac
+}
+
+# editor_https_ok DOMAIN: Caddy answers for DOMAIN and the editor behind it answers (not a 502).
+editor_https_ok() {
+    local code
+    code=$(curl -sk -o /dev/null -w '%{http_code}' --max-time 15 --resolve "$1:443:127.0.0.1" "https://$1/" 2>/dev/null) || true
+    case "$code" in
+        200|301|302|303|307|308|401|403) return 0 ;;
+    esac
+    return 1
+}
+
+# editor_wait_https DOMAIN: editor_https_ok, tried again for up to EDITOR_HTTPS_WAIT_SECONDS (Caddy
+# may still be getting its certificate).
+editor_wait_https() {
+    local waited=0
+    while ! editor_https_ok "$1"; do
+        [ "$waited" -ge "${EDITOR_HTTPS_WAIT_SECONDS:-60}" ] && return 1
+        sleep 3
+        waited=$((waited + 3))
+    done
+    return 0
+}
+
+# editor_listen_address: the address the process on the editor port listens on ("127.0.0.1", "0.0.0.0", ...).
+editor_listen_address() {
+    ss -ltnH "sport = :$(editor_port)" 2>/dev/null | awk '{ n = split($4, a, ":"); sub(":" a[n] "$", "", $4); print $4; exit }'
+}
+
+# editor_undo: take out the two lines this script added and restart the editor.
+editor_undo() {
+    local tmp
+    tmp=$(mktemp)
+    grep -v -x -F -e "$EDITOR_LOCAL_MARK" -e "WEB_IP=127.0.0.1" "$EDITOR_SETTINGS" > "$tmp" || true
+    cat "$tmp" > "$EDITOR_SETTINGS"
+    rm -f "$tmp"
+    systemctl restart mediamtx-webeditor > /dev/null 2>&1 || true
+}
+
+# editor_close_port PORT: remove the plain PORT/tcp entry from the public zone (now and for the next boot).
+# No reload: a reload kills local multicast senders. Sets EDITOR_PORT_CLOSED to 1 when something was removed.
+editor_close_port() {
+    local port="$1" mode
+    EDITOR_PORT_CLOSED=0
+    for mode in "" "--permanent"; do
+        if firewall-cmd $mode --zone=public --query-port="$port/tcp" > /dev/null 2>&1; then
+            firewall-cmd $mode --zone=public --remove-port="$port/tcp" > /dev/null 2>&1 && EDITOR_PORT_CLOSED=1
+        fi
+    done
+}
+
+editor_local_only() {
+    local domain="$1" waited=0 addr port
+    port=$(editor_port)
+
+    [ -f "$EDITOR_UNIT_FILE" ] || return 0
+    if [ ! -f "$EDITOR_SETTINGS" ]; then
+        echo "ℹ  The web editor stays on every address (port $port): this web editor version has no"
+        echo "   settings file yet. Update the web editor, then run this script again."
+        return 0
+    fi
+    if [ -n "$(editor_setting WEB_IP)" ]; then
+        echo "ℹ  The web editor address is set in $EDITOR_SETTINGS (WEB_IP=$(editor_setting WEB_IP)). It was left as it is."
+        echo "   Caddy reaches the editor on localhost, so WEB_IP must be 127.0.0.1 or 0.0.0.0 for https://$domain to work."
+        return 0
+    fi
+    if ! editor_wait_https "$domain"; then
+        echo "ℹ  https://$domain did not answer from this server yet, so the web editor was left on every address."
+        echo "   When https://$domain works, run this script again."
+        return 0
+    fi
+
+    printf '%s\nWEB_IP=127.0.0.1\n' "$EDITOR_LOCAL_MARK" >> "$EDITOR_SETTINGS"
+    systemctl restart mediamtx-webeditor > /dev/null 2>&1 || true
+    while [ "$waited" -lt "${EDITOR_WAIT_SECONDS:-20}" ]; do
+        addr=$(editor_listen_address)
+        [ -n "$addr" ] && break
+        sleep 1
+        waited=$((waited + 1))
+    done
+    addr=$(editor_listen_address)
+    if [ "$addr" != "127.0.0.1" ]; then
+        editor_undo
+        echo "WARNING: the web editor did not move to 127.0.0.1 (it listens on '${addr:-nothing}'). The change was undone;"
+        echo "         port $port stays open as it was."
+        return 0
+    fi
+    if ! editor_https_ok "$domain"; then
+        editor_undo
+        echo "WARNING: https://$domain stopped answering after the web editor moved to 127.0.0.1. The change was undone;"
+        echo "         port $port stays open as it was."
+        return 0
+    fi
+
+    echo "✓ The web editor now listens on this server only (127.0.0.1:$port). Open it at https://$domain"
+    if command -v firewall-cmd > /dev/null 2>&1 && firewall-cmd --state > /dev/null 2>&1; then
+        editor_close_port "$port"
+        if [ "$EDITOR_PORT_CLOSED" = 1 ]; then
+            echo "✓ Port $port closed in the firewall (firewalld)"
+        fi
+    else
+        echo "ℹ  firewalld is not running, so no firewall rule was changed. If another firewall allows port $port, close it there."
+    fi
+    echo "   To undo: remove the WEB_IP=127.0.0.1 line from $EDITOR_SETTINGS, run"
+    echo "   systemctl restart mediamtx-webeditor, and run:"
+    echo "   firewall-cmd --zone=public --add-port=$port/tcp && firewall-cmd --permanent --zone=public --add-port=$port/tcp"
+    return 0
+}
+# <<< editor_local_only
+
+# >>> site_had_api_proxy
+# site_had_api_proxy CADDYFILE DOMAIN: returns 0 when the site block of DOMAIN has the old line that
+# sent /api/* to the MediaMTX API (port 9997). Other sites in the same file are not looked at.
+site_had_api_proxy() {
+    local cf="$1" domain="$2" tmp all rest
+    [ -f "$cf" ] || return 1
+    tmp=$(mktemp)
+    if ! caddy_remove_site "$cf" "$tmp" "$domain"; then
+        rm -f "$tmp"
+        return 1
+    fi
+    all=$(grep -c -E 'reverse_proxy[[:space:]]+/api/\*[[:space:]]+[^[:space:]]*:9997' "$cf" || true)
+    rest=$(grep -c -E 'reverse_proxy[[:space:]]+/api/\*[[:space:]]+[^[:space:]]*:9997' "$tmp" || true)
+    rm -f "$tmp"
+    [ "${all:-0}" -gt "${rest:-0}" ]
+}
+# <<< site_had_api_proxy
+
 echo "=========================================="
 echo "Caddy Setup for MediaMTX"
 echo "=========================================="
@@ -219,23 +381,46 @@ echo "=========================================="
 echo "Step 4: Creating Caddyfile"
 echo "=========================================="
 
+# Which sites this block serves (ops #1510):
+#  - /hls/*, /webrtc/* and /metrics go to MediaMTX, as before.
+#  - everything else goes to the web editor, the way the Ubuntu script does it (the editor has its own
+#    login and its own /api/ paths). With no editor installed, the one-line default page stays.
+#  - the MediaMTX API (port 9997) is NOT proxied: the web editor reads it on this server, and nothing
+#    else needs it at https://DOMAIN/api/.
+EDITOR_PORT=$(editor_port)
+if [ -f "$EDITOR_UNIT_FILE" ]; then
+    EDITOR_ROUTE="    # Web editor (everything that is not a stream path)
+    handle {
+        reverse_proxy localhost:$EDITOR_PORT
+    }"
+else
+    EDITOR_ROUTE="    # Default page
+    respond / \"MediaMTX Server - Use appropriate endpoints for streaming\" 200"
+fi
+
 MEDIAMTX_CADDY_BLOCK="# MediaMTX Configuration
 $DOMAIN {
     # HLS streams
-    reverse_proxy /hls/* localhost:8888
+    handle /hls/* {
+        reverse_proxy localhost:8888
+    }
 
     # WebRTC HTTP
-    reverse_proxy /webrtc/* localhost:8889
-
-    # API (if enabled)
-    reverse_proxy /api/* localhost:9997
+    handle /webrtc/* {
+        reverse_proxy localhost:8889
+    }
 
     # Metrics (if enabled)
-    reverse_proxy /metrics localhost:9998
+    handle /metrics {
+        reverse_proxy localhost:9998
+    }
 
-    # Default page
-    respond / \"MediaMTX Server - Use appropriate endpoints for streaming\" 200
+$EDITOR_ROUTE
 }"
+
+# Does the block we are about to replace send /api/* to the MediaMTX API? Remember it, for the notice at the end.
+OLD_API_PROXY=0
+if site_had_api_proxy /etc/caddy/Caddyfile "$DOMAIN"; then OLD_API_PROXY=1; fi
 
 # Only this domain's block is added or replaced. The old file is backed up and put back if
 # the new one does not validate (ops #1317).
@@ -279,11 +464,30 @@ fi
 
 echo ""
 echo "=========================================="
+echo "Step 6: Web Editor Address"
+echo "=========================================="
+editor_local_only "$DOMAIN" || true
+
+if [ "$OLD_API_PROXY" = 1 ]; then
+    echo ""
+    echo "What changed on this server in this run:"
+    echo "  - The MediaMTX API (port 9997) is no longer available at https://$DOMAIN/api/."
+    echo "    The web editor still reads it on this server. Nothing else we ship calls it at that address."
+    echo "  - To go back to the old Caddyfile: cp ${CADDYFILE_BACKUP:-<the backup named above>} /etc/caddy/Caddyfile && systemctl reload caddy"
+fi
+
+echo ""
+echo "=========================================="
 echo "Installation Complete!"
 echo "=========================================="
 echo ""
 echo "MediaMTX is now accessible via HTTPS:"
 echo "  - Domain: https://$DOMAIN"
+if [ -f "$EDITOR_UNIT_FILE" ]; then
+    echo "  - Web editor: https://$DOMAIN"
+else
+    echo "  - Web editor: not installed here. Install it, then run this script again to put it behind HTTPS."
+fi
 echo ""
 echo "HTTPS Endpoints:"
 echo "  - HLS:     https://$DOMAIN/hls/[stream-name]/index.m3u8"
@@ -306,5 +510,5 @@ echo "  - Reload Caddy:  systemctl reload caddy"
 echo "  - Test config:   caddy validate --config /etc/caddy/Caddyfile"
 echo ""
 echo "Note: RTSP/RTMP/SRT still use direct IP access (not through Caddy)"
-echo "      Only HLS and WebRTC benefit from HTTPS via Caddy"
+echo "      Only HLS, WebRTC and the web editor use HTTPS via Caddy"
 echo ""
