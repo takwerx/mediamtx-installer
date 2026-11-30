@@ -218,8 +218,9 @@ old Caddyfile is kept as `/etc/caddy/Caddyfile.backup.DATE`.
 
 The stream addresses on the Rocky 9 Caddy name use the plain stream name: `https://yourdomain.com/hls/NAME/index.m3u8`
 and `https://yourdomain.com/webrtc/NAME/` play the stream called `NAME`. (Before this change the site asked MediaMTX
-for a stream called `hls/NAME`, so the printed address gave 404.) A stream you named `hls/NAME` to get around that
-still plays at the same address. Boxes that ran an older script keep the old behaviour until the script is run again.
+for a stream called `hls/NAME`, so the printed address gave 404.) An HLS stream you named `hls/NAME` to get around
+that still plays at the same address. A WebRTC stream you named `webrtc/NAME` is now at
+`https://yourdomain.com/webrtc/webrtc/NAME/`. Boxes that ran an older script keep the old behaviour until the script is run again.
 
 ---
 

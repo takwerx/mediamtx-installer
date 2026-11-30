@@ -386,9 +386,13 @@ echo "=========================================="
 #  - /hls/*, /webrtc/* and /metrics go to MediaMTX, as before.
 #  - /hls and /webrtc are cut off before MediaMTX sees the path (ops #1560): MediaMTX has no base path,
 #    so with the prefix kept, /hls/cam1/ asked for a stream called "hls/cam1". Its redirects start with
-#    "/", so Location gets the prefix put back. If the cut path gives 404, the original path is tried
-#    once more, so a stream that was named "hls/cam1" to get around the old behaviour still plays.
-#    WebRTC asks with a POST, so both proxy lines there keep the small request body for the second try.
+#    "/", so Location gets the prefix put back. If the cut path gives 404 (no such stream) or 401 (MediaMTX
+#    checks the HLS session before it looks for the path, and the session belongs to "hls/cam1"), the
+#    original path is tried once more, so a stream that was named "hls/cam1" to get around the old
+#    behaviour still plays in a real player.
+#    WebRTC has no second try: its offer is a POST, and a POST body cannot be sent twice through this
+#    retry (the second try arrived empty, "no ice-ufrag"). A stream named "webrtc/cam1" is now at
+#    /webrtc/webrtc/cam1/.
 #  - everything else goes to the web editor, the way the Ubuntu script does it (the editor has its own
 #    login and its own /api/ paths). With no editor installed, the one-line default page stays.
 #  - the MediaMTX API (port 9997) is NOT proxied: the web editor reads it on this server, and nothing
@@ -410,7 +414,7 @@ $DOMAIN {
     handle_path /hls/* {
         reverse_proxy localhost:8888 {
             header_down Location ^/ /hls/
-            @missing status 404
+            @missing status 401 404
             handle_response @missing {
                 rewrite * {http.request.orig_uri}
                 reverse_proxy localhost:8888
@@ -421,15 +425,7 @@ $DOMAIN {
     # WebRTC HTTP: https://DOMAIN/webrtc/NAME/ plays the stream called NAME.
     handle_path /webrtc/* {
         reverse_proxy localhost:8889 {
-            request_buffers 64KB
             header_down Location ^/ /webrtc/
-            @missing status 404
-            handle_response @missing {
-                rewrite * {http.request.orig_uri}
-                reverse_proxy localhost:8889 {
-                    request_buffers 64KB
-                }
-            }
         }
     }
 

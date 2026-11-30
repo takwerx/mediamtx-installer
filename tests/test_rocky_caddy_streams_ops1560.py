@@ -7,8 +7,10 @@ went to "webrtc/cam1"), and the script printed a WebRTC address (/webrtc/?stream
 a MediaMTX address at all.
 
 Now: the prefix is cut off, MediaMTX redirects get the prefix put back, and a 404 for the cut path
-is tried once more with the original path, so a stream that was named "hls/cam1" to get around the
-old behaviour keeps playing at the address it had.
+is tried once more with the original path, so an HLS stream that was named "hls/cam1" to get around
+the old behaviour keeps playing at the address it had. WebRTC has no second try: the WHEP offer is a
+POST, and the body cannot be sent twice (real MediaMTX got an empty offer). A stream named
+"webrtc/cam1" is at /webrtc/webrtc/cam1/ after a re-run.
 
 Two kinds of test:
   - text tests (always run): the rendered block and the printed addresses.
@@ -87,14 +89,16 @@ class Text(unittest.TestCase):
         self.assertIn('header_down Location ^/ /hls/\n', self.block)
         self.assertIn('header_down Location ^/ /webrtc/\n', self.block)
 
-    def test_a_404_for_the_cut_path_is_tried_again_with_the_original_path(self):
-        self.assertEqual(self.block.count('@missing status 404'), 2)
-        self.assertEqual(self.block.count('rewrite * {http.request.orig_uri}'), 2)
+    def test_a_404_or_401_for_the_cut_hls_path_is_tried_again_with_the_original_path(self):
+        hls, webrtc = self.block.split('handle_path /webrtc/*')
+        self.assertEqual(hls.count('@missing status 401 404'), 1)
+        self.assertEqual(hls.count('rewrite * {http.request.orig_uri}'), 1)
 
-    def test_the_webrtc_retry_keeps_the_request_body(self):
-        # WebRTC asks with a POST (the WHEP offer). Without this the second try sends no body and fails.
-        self.assertEqual(self.block.count('request_buffers 64KB'), 2)
-        self.assertNotIn('request_buffers', self.block.split('handle_path /webrtc/*')[0])
+    def test_webrtc_has_no_second_try(self):
+        # The WHEP offer is a POST. A second try through handle_response sent an empty body to real MediaMTX.
+        webrtc = self.block.split('handle_path /webrtc/*')[1]
+        self.assertNotIn('handle_response', webrtc.split('# Metrics')[0])
+        self.assertNotIn('request_buffers', self.block)
 
     def test_the_printed_webrtc_address_is_one_mediamtx_serves(self):
         script = read(ROCKY)
@@ -129,6 +133,11 @@ class StandIn(BaseHTTPRequestHandler):
     def do_GET(self):
         path, _, query = self.path.partition('?')
         name = path.strip('/')
+        if path.endswith('/video1_stream.m3u8'):
+            name = path[1:-len('/video1_stream.m3u8')]
+            if name not in STREAMS:       # MediaMTX checks the session cookie first: it belongs to another path
+                return self.send(401, b'{"status":"error","error":"session not found"}')
+            return self.send(200, b'#EXTM3U\n#EXT-X-VERSION:10\n')
         if path.endswith('/index.m3u8'):
             name = path[1:-len('/index.m3u8')]
             if name not in STREAMS:
@@ -149,7 +158,7 @@ class StandIn(BaseHTTPRequestHandler):
         name = path[1:-len('/whep')] if path.endswith('/whep') else path.strip('/')
         if name not in STREAMS:
             return self.no_stream(name)
-        self.send(400, b'{"status":"error","error":"failed to unmarshal SDP: EOF"}')
+        self.send(400, ('{"status":"error","error":"got %d bytes of offer"}' % n).encode())
 
 
 def free_port():
@@ -233,6 +242,15 @@ class Routing(unittest.TestCase):
         self.assertEqual(status, 404, body)
         self.assertIn(b'no stream is available', body)
 
+    def test_the_variant_playlist_of_a_stream_named_with_the_old_prefix_plays(self):
+        # MediaMTX answers 401 (session not found) for the cut path, not 404: the session belongs to "hls/legacy".
+        status, _, body = self.request('GET', '/hls/legacy/video1_stream.m3u8')
+        self.assertEqual(status, 200, body)
+
+    def test_the_variant_playlist_by_the_stream_name_plays(self):
+        status, _, body = self.request('GET', '/hls/plainstream/video1_stream.m3u8')
+        self.assertEqual(status, 200, body)
+
     def test_a_stream_named_with_the_old_prefix_keeps_its_address(self):
         status, _, body = self.request('GET', '/hls/legacy/index.m3u8')
         self.assertEqual(status, 200, body)
@@ -253,11 +271,19 @@ class Routing(unittest.TestCase):
     def test_the_whep_call_reaches_the_stream(self):
         status, _, body = self.request('POST', '/webrtc/plainstream/whep', body=b'v=0')
         self.assertEqual(status, 400, body)          # the stream was found; the stand-in dislikes the SDP
-        self.assertIn(b'unmarshal SDP', body)
+        self.assertIn(b'got 3 bytes of offer', body)
 
-    def test_the_whep_call_for_a_stream_named_with_the_old_prefix_still_works(self):
-        status, _, body = self.request('POST', '/webrtc/legacy/whep', body=b'v=0')
+    def test_a_big_whep_offer_arrives_whole(self):
+        offer = b'v=0\r\n' + b'a=candidate:1 1 UDP 2130706431 10.0.0.1 9 typ host\r\n' * 100
+        status, _, body = self.request('POST', '/webrtc/plainstream/whep', body=offer)
         self.assertEqual(status, 400, body)
+        self.assertIn(('got %d bytes of offer' % len(offer)).encode(), body)
+
+    def test_a_webrtc_stream_named_with_the_old_prefix_moves_to_the_doubled_address(self):
+        status, _, body = self.request('POST', '/webrtc/webrtc/legacy/whep', body=b'v=0')
+        self.assertEqual(status, 400, body)
+        status, _, body = self.request('POST', '/webrtc/legacy/whep', body=b'v=0')
+        self.assertEqual(status, 404, body)
 
     def test_the_whep_call_for_a_stream_that_does_not_exist_is_404(self):
         status, _, body = self.request('POST', '/webrtc/nothing/whep', body=b'v=0')
@@ -287,13 +313,25 @@ class RoutingBeforeTheChange(Routing):
         self.assertEqual(status, 404, body)
         self.assertIn(b"path 'webrtc/plainstream'", body)
 
-    def test_the_whep_call_for_a_stream_named_with_the_old_prefix_still_works(self):
+    def test_a_webrtc_stream_named_with_the_old_prefix_moves_to_the_doubled_address(self):
         status, _, _ = self.request('POST', '/webrtc/legacy/whep', body=b'v=0')
-        self.assertEqual(status, 400)
+        self.assertEqual(status, 400)               # old block: the old address is the one that works
+
+    def test_a_big_whep_offer_arrives_whole(self):
+        status, _, _ = self.request('POST', '/webrtc/plainstream/whep', body=b'v=0' * 100)
+        self.assertEqual(status, 404)
 
     def test_a_stream_that_does_not_exist_is_still_404(self):
         status, _, _ = self.request('GET', '/hls/nothing/index.m3u8')
         self.assertEqual(status, 404)
+
+    def test_the_variant_playlist_of_a_stream_named_with_the_old_prefix_plays(self):
+        status, _, _ = self.request('GET', '/hls/legacy/video1_stream.m3u8')
+        self.assertEqual(status, 200)
+
+    def test_the_variant_playlist_by_the_stream_name_plays(self):
+        status, _, _ = self.request('GET', '/hls/plainstream/video1_stream.m3u8')
+        self.assertEqual(status, 401)               # old block: no stream, session not found
 
     def test_the_cookie_check_redirect_stays_under_the_prefix(self):
         status, headers, _ = self.request('GET', '/hls/plainstream/index.m3u8', follow=False)
