@@ -432,6 +432,10 @@ ufw allow from YOUR-IP to any port 5000
 ufw deny 5000
 ```
 
+To make the web editor listen on one private address only (a VPN address, for example), set `WEB_IP` in the
+settings file. See [Web editor settings file](#web-editor-settings-file) below. A firewall rule alone does not
+move the address the editor listens on.
+
 ### 3. Encryption
 - RTSPS and HLS encryption are enabled automatically when Caddy is installed
 - Add SRT passphrases for encrypted SRT streams via Protocols tab
@@ -453,6 +457,40 @@ The web editor has auto-update functionality from GitHub releases. Check for Med
 ```bash
 curl -s https://api.github.com/repos/bluenviron/mediamtx/releases/latest | grep tag_name
 ```
+
+---
+
+## Web editor settings file
+
+Four web editor settings live in `/etc/mediamtxmanager/config`. Updates and installer re-runs never change this file,
+so a setting you made stays after every update. The web editor makes the file the first time it starts.
+
+```
+WEB_IP=10.8.0.1
+WEB_PORT=5000
+CONFIG_FILE=/usr/local/etc/mediamtx.yml
+BACKUP_DIRECTORY=/usr/local/etc/mediamtx_backups
+```
+
+| Setting | What it does | Default |
+|---------|--------------|---------|
+| `WEB_IP` | The address the web editor listens on. `0.0.0.0` = every address on the server. A VPN or LAN address = only that network. `127.0.0.1` = this server only. | `0.0.0.0` |
+| `WEB_PORT` | The port the web editor listens on. | `5000` |
+| `CONFIG_FILE` | The MediaMTX configuration file the editor edits. | `/usr/local/etc/mediamtx.yml` |
+| `BACKUP_DIRECTORY` | The folder where the editor keeps copies of that file. | `/usr/local/etc/mediamtx_backups` |
+
+- One setting per line, `NAME=value`, no spaces around `=`, no comment after a value. A line that starts with `#` is a comment.
+- Apply a change with: `sudo systemctl restart mediamtx-webeditor`
+- A `WEB_IP` that is not an IP address makes the editor listen on `127.0.0.1` only (never on every address). The editor
+  prints a warning to its log: `journalctl -u mediamtx-webeditor -n 50`.
+- If you edited the listen line or the two paths inside `mediamtx_config_editor.py` before, the first start after an
+  update copies those edits into the settings file. Check the file after the update.
+- If Caddy runs on the same server, keep `WEB_IP` at `127.0.0.1` or `0.0.0.0`: Caddy sends visitors to `localhost`.
+- The firewall is separate. The installer opens port 5000 once, on the first install. Close or limit it yourself
+  (`ufw`, `firewall-cmd`) if only a private network should reach it.
+- infra-TAK sets the editor's address and port itself. Leave `WEB_IP` and `WEB_PORT` unset there.
+- Rollback in the editor's Versions tab: a version from before this file exists gets your settings written into its own
+  file, so the address does not change.
 
 ---
 
@@ -487,6 +525,7 @@ sudo systemctl restart mediamtx
 | MediaMTX config | `/usr/local/etc/mediamtx.yml` |
 | MediaMTX binary | `/usr/local/bin/mediamtx` |
 | Web editor app | `/opt/mediamtx-webeditor/mediamtx_config_editor.py` |
+| Web editor settings (address, port, paths) | `/etc/mediamtxmanager/config` |
 | Web editor users | `/opt/mediamtx-webeditor/users.json` |
 | Group metadata | `/opt/mediamtx-webeditor/group_names.json` |
 | Config backups | `/opt/mediamtx-webeditor/backups/` |
