@@ -316,8 +316,9 @@ if [ "$EUID" -ne 0 ]; then
     exit 1
 fi
 
-# Check if MediaMTX is installed
-if ! command -v mediamtx &> /dev/null || [ ! -f /usr/local/etc/mediamtx.yml ]; then
+# Check if MediaMTX is installed. Under sudo, Rocky's PATH (secure_path) has no /usr/local/bin, where the
+# installer puts the binary, so look there by path too (ops #1510; the editor installer had the same trap, ops #396).
+if { ! command -v mediamtx &> /dev/null && [ ! -x /usr/local/bin/mediamtx ]; } || [ ! -f /usr/local/etc/mediamtx.yml ]; then
     echo "ERROR: MediaMTX is not installed!"
     echo "Please run the MediaMTX installation script first."
     exit 1

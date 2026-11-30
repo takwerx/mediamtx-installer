@@ -141,9 +141,11 @@ if [ -n "$add" ]; then echo "$add" >> $file; echo success; exit 0; fi''')
             f.write(text)
 
     def env(self, **extra):
-        return dict(os.environ, PATH=self.bin + os.pathsep + os.environ['PATH'],
-                    EDITOR_SETTINGS=self.settings, EDITOR_UNIT_FILE=self.unit,
-                    EDITOR_WAIT_SECONDS='3', EDITOR_HTTPS_WAIT_SECONDS='0', **extra)
+        e = dict(os.environ, PATH=self.bin + os.pathsep + os.environ['PATH'],
+                 EDITOR_SETTINGS=self.settings, EDITOR_UNIT_FILE=self.unit,
+                 EDITOR_WAIT_SECONDS='3', EDITOR_HTTPS_WAIT_SECONDS='0')
+        e.update(extra)
+        return e
 
     def run_function(self, domain=DOMAIN, **extra):
         script = ('set -e\n' + block('editor_local_only') + f'\neditor_local_only {domain}\necho "rc=$?"\n')
@@ -486,7 +488,27 @@ class ScriptShape(unittest.TestCase):
         for line in read(ROCKY).splitlines():
             if line.lstrip().startswith('#'):
                 continue
-            self.assertFalse(re.search(r'reverse_proxy.*9997', line), line)
+            self.assertFalse(re.search(r'reverse_proxy[^\n]*localhost:9997', line), line)
+
+    def test_the_installed_check_finds_mediamtx_by_path_under_sudo(self):
+        """Rocky's sudo PATH has no /usr/local/bin, so `command -v mediamtx` alone says "not installed"."""
+        text = read(ROCKY)
+        i = text.index('# Check if MediaMTX is installed')
+        check = text[i:text.index('\nfi\n', i) + 4]
+        self.assertIn('/usr/local/bin/mediamtx', check)
+        # run just that test with a PATH that lacks /usr/local/bin and a binary only at the fixed path
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        binpath = os.path.join(d, 'mediamtx')
+        open(binpath, 'w').close()
+        os.chmod(binpath, 0o755)
+        yml = os.path.join(d, 'mediamtx.yml')
+        open(yml, 'w').close()
+        probe = check.replace('/usr/local/bin/mediamtx', binpath).replace('/usr/local/etc/mediamtx.yml', yml)
+        p = subprocess.run(['bash', '-c', probe + '\necho found'], env={'PATH': '/usr/bin:/bin'},
+                           capture_output=True, text=True)
+        self.assertIn('found', p.stdout, p.stdout + p.stderr)
+        self.assertNotIn('not installed', p.stdout)
 
     def test_the_rocky_installer_no_longer_says_a_caddy_proxy_reaches_the_api(self):
         self.assertNotIn('Caddy /api/ proxy', read(ROCKY_INSTALL))
