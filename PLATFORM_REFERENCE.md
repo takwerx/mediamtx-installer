@@ -159,6 +159,11 @@ Re-running an installer is how people update MediaMTX: the script fetches `relea
   📖 as written in `Ubuntu_22.04_Install_MediaMTX_Caddy.sh`; official install steps: https://caddyserver.com/docs/install#debian-ubuntu-raspbian
 - Firewall: `ufw` where present, else `firewall-cmd` (runtime and permanent rule, no reload). SSH, 80, 443, 5000 and TAK ports are never closed by the editor.
 - Browser player: hls.js is vendored and served from `/static/hls.min.js` so the console works air-gapped.
+  - Pinned to hls.js **1.7.4** (npm `hls.js@1.7.4`, `dist/hls.min.js`, sha256 `cfc70cc9...3bbe`, ops #1527). The file is embedded as base64 in the editor (`HLS_JS_B64`) and `tests/test_hls_vendored_ops1527.py` pins its bytes, so moving it is a deliberate change of the string, `HLS_JS_VERSION` and `HLS_JS_SHA256` together. Source: https://github.com/video-dev/hls.js/releases (the 1.7.0 notes say no public exports were removed and no change is needed to move from 1.6 to 1.7).
+  - The file is served with `Cache-Control: public, max-age=86400` on `/static/` and `/shared/`, so for up to 24 hours a browser keeps the hls.js it already had, with a new page after an Update, or with an old page after a Rollback. ✅ verified 2026-11-30 on an Ubuntu 22.04 box (Update then Rollback through the editor's own routes, real Chrome, share link): both mixes play.
+  - ✅ verified 2026-11-30 (real Chrome 158 against MediaMTX v1.21.4, options as the editor builds them): hls.js 1.6.16 and 1.7.4 both start and keep playing `mpegts`, `fmp4` and `lowLatency` (latency about 0.9 s), with and without B-frames, on a 3-segment playlist, and with 0.4 s added to every answer.
+  - ✅ verified 2026-11-30: MediaMTX answers `lowLatency` with fewer than 7 segments by refusing the config (`'hlsSegmentCount' must be at least 7 when 'hlsVariant' is 'lowLatency'`).
+
 
 ## 5. Open items (not contracts yet)
 - Link GStreamer's `rtpklvpay` and `rtspclientsink` docs and prove KLV-over-RTSP on a box.
