@@ -162,6 +162,116 @@ wait_for_certs() {
 }
 # <<< wait_for_certs
 
+# >>> editor_local_only
+# Once HTTPS through Caddy works, the web editor has no reason to listen on every address, so this
+# moves it to 127.0.0.1 and closes port 5000 (ops #1505). It changes nothing on its own authority:
+#  - a WEB_IP the admin already set is kept, and so is a WEB_PORT other than 5000 (Caddy sends visitors to 5000);
+#  - no settings file means an editor that does not read it yet (it is created at the first start of
+#    the current editor), so nothing is written;
+#  - HTTPS through Caddy must answer before and after, and the editor must really listen on 127.0.0.1:
+#    otherwise the line is taken out again and the firewall is left alone;
+#  - only the exact rule "5000/tcp" from anywhere is deleted, never a rule that names a source address.
+# It never returns an error to the caller: the Caddy setup is finished either way.
+EDITOR_SETTINGS="${EDITOR_SETTINGS:-/etc/mediamtxmanager/config}"
+EDITOR_UNIT_FILE="${EDITOR_UNIT_FILE:-/etc/systemd/system/mediamtx-webeditor.service}"
+EDITOR_LOCAL_MARK="# Set by the Caddy setup script: Caddy runs on this server, so the web editor listens here only."
+
+# editor_setting NAME: the last value of NAME in the settings file (comments and quotes ignored).
+editor_setting() {
+    [ -f "$EDITOR_SETTINGS" ] || return 0
+    awk -F= -v n="$1" '
+        /^[ \t]*#/ { next }
+        { k = $1; gsub(/[ \t]/, "", k) }
+        k == n { v = substr($0, index($0, "=") + 1); gsub(/["\047 \t\r]/, "", v); last = v }
+        END { print last }' "$EDITOR_SETTINGS"
+}
+
+# editor_https_ok DOMAIN: Caddy answers for DOMAIN and the editor behind it answers (not a 502).
+editor_https_ok() {
+    local code
+    code=$(curl -sk -o /dev/null -w '%{http_code}' --max-time 15 --resolve "$1:443:127.0.0.1" "https://$1/" 2>/dev/null) || true
+    case "$code" in
+        200|301|302|303|307|308|401|403) return 0 ;;
+    esac
+    return 1
+}
+
+# editor_listen_address: the address the process on port 5000 listens on ("127.0.0.1", "0.0.0.0", ...).
+editor_listen_address() {
+    ss -ltnH 'sport = :5000' 2>/dev/null | awk '{ n = split($4, a, ":"); sub(":" a[n] "$", "", $4); print $4; exit }'
+}
+
+# editor_undo: take out the two lines this script added and restart the editor.
+editor_undo() {
+    local tmp
+    tmp=$(mktemp)
+    grep -v -x -F -e "$EDITOR_LOCAL_MARK" -e "WEB_IP=127.0.0.1" "$EDITOR_SETTINGS" > "$tmp" || true
+    cat "$tmp" > "$EDITOR_SETTINGS"
+    rm -f "$tmp"
+    systemctl restart mediamtx-webeditor > /dev/null 2>&1 || true
+}
+
+editor_local_only() {
+    local domain="$1" waited=0 addr
+
+    [ -f "$EDITOR_UNIT_FILE" ] || return 0
+    if [ ! -f "$EDITOR_SETTINGS" ]; then
+        echo "ℹ  The web editor stays on every address (port 5000): this web editor version has no"
+        echo "   settings file yet. Update the web editor, then run this script again."
+        return 0
+    fi
+    if [ -n "$(editor_setting WEB_IP)" ]; then
+        echo "ℹ  The web editor address is set in $EDITOR_SETTINGS (WEB_IP=$(editor_setting WEB_IP)). It was left as it is."
+        return 0
+    fi
+    if [ -n "$(editor_setting WEB_PORT)" ] && [ "$(editor_setting WEB_PORT)" != "5000" ]; then
+        echo "ℹ  The web editor port is set to $(editor_setting WEB_PORT) in $EDITOR_SETTINGS, but Caddy sends visitors"
+        echo "   to port 5000. Nothing was changed."
+        return 0
+    fi
+    if ! editor_https_ok "$domain"; then
+        echo "ℹ  https://$domain did not answer from this server yet, so the web editor was left on every address."
+        echo "   When https://$domain works, run this script again."
+        return 0
+    fi
+
+    printf '%s\nWEB_IP=127.0.0.1\n' "$EDITOR_LOCAL_MARK" >> "$EDITOR_SETTINGS"
+    systemctl restart mediamtx-webeditor > /dev/null 2>&1 || true
+    while [ "$waited" -lt "${EDITOR_WAIT_SECONDS:-20}" ]; do
+        addr=$(editor_listen_address)
+        [ -n "$addr" ] && break
+        sleep 1
+        waited=$((waited + 1))
+    done
+    addr=$(editor_listen_address)
+    if [ "$addr" != "127.0.0.1" ]; then
+        editor_undo
+        echo "WARNING: the web editor did not move to 127.0.0.1 (it listens on '${addr:-nothing}'). The change was undone;"
+        echo "         port 5000 stays open as it was."
+        return 0
+    fi
+    if ! editor_https_ok "$domain"; then
+        editor_undo
+        echo "WARNING: https://$domain stopped answering after the web editor moved to 127.0.0.1. The change was undone;"
+        echo "         port 5000 stays open as it was."
+        return 0
+    fi
+
+    echo "✓ The web editor now listens on this server only (127.0.0.1:5000). Open it at https://$domain"
+    if command -v ufw > /dev/null 2>&1 && ufw status 2>/dev/null | grep -q '^Status: active'; then
+        if ufw status 2>/dev/null | grep -E '^5000/tcp +ALLOW +Anywhere' > /dev/null; then
+            ufw delete allow 5000/tcp > /dev/null 2>&1 || true
+            echo "✓ Port 5000 closed in the firewall (ufw)"
+        fi
+    else
+        echo "ℹ  No active ufw found. If another firewall allows port 5000, close it there."
+    fi
+    echo "   To undo: remove the WEB_IP=127.0.0.1 line from $EDITOR_SETTINGS, run"
+    echo "   systemctl restart mediamtx-webeditor, and run: ufw allow 5000/tcp"
+    return 0
+}
+# <<< editor_local_only
+
 echo "=========================================="
 echo "Caddy Setup for MediaMTX v2.0"
 echo "=========================================="
@@ -415,6 +525,15 @@ if [ "$SKIP_CERTS" != "true" ]; then
         echo "WARNING: MediaMTX may have issues. Check: journalctl -u mediamtx -n 50"
     fi
 fi
+
+# ==========================================
+# Step 7: Keep the web editor off the open internet
+# ==========================================
+echo ""
+echo "=========================================="
+echo "Step 7: Web Editor Address"
+echo "=========================================="
+editor_local_only "$DOMAIN" || true
 
 echo ""
 echo "=========================================="

@@ -670,8 +670,11 @@ class EditorUpdateTest(unittest.TestCase):
             self.fetched.append(req.full_url)
             return io.BytesIO(code.encode() if 'mediamtx_config_editor.py' in req.full_url else b'x' * 600 + b'ST0601')
 
+        # Pin the running version like check() does, so these tests do not depend on the
+        # version line in the file under test (they broke when v2.1.22-dev became v2.1.22).
         with mock.patch.object(self.m, 'github_latest_release', return_value=self.release(tag)), \
                 mock.patch.object(self.m, 'get_update_channel', return_value=channel), \
+                mock.patch.object(self.m, 'CURRENT_VERSION', 'v2.1.21-dev'), \
                 mock.patch.object(self.m, 'schedule_editor_self_restart', return_value=False), \
                 mock.patch.object(self.m, 'backup_config_file', return_value=None), \
                 mock.patch.object(self.m, 'KLV_SIDECAR', os.path.join(self._tmp.name, 'klv-to-cot.py')), \

@@ -40,7 +40,7 @@ def add_no_cache_headers(response):
     return response
 
 # Version - used by auto-update checker
-CURRENT_VERSION = "v2.1.22-dev"
+CURRENT_VERSION = "v2.1.23-dev"
 GITHUB_REPO = "takwerx/mediamtx-installer"
 GITHUB_RAW_URL = f"https://raw.githubusercontent.com/{GITHUB_REPO}/main/config-editor/mediamtx_config_editor.py"
 GITHUB_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
@@ -14196,7 +14196,7 @@ VENV_PINS = {
     'werkzeug': '3.1.9',
     'blinker': '1.9.0',
     'certifi': '2026.11.20',
-    'charset-normalizer': '3.5.2',
+    'charset-normalizer': '3.5.3',
     'click': '8.5.1',
     'idna': '3.20',
     'itsdangerous': '2.2.0',
