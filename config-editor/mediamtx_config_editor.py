@@ -14196,7 +14196,7 @@ VENV_PINS = {
     'werkzeug': '3.1.9',
     'blinker': '1.9.0',
     'certifi': '2026.11.20',
-    'charset-normalizer': '3.5.2',
+    'charset-normalizer': '3.5.3',
     'click': '8.5.1',
     'idna': '3.20',
     'itsdangerous': '2.2.0',
