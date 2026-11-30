@@ -43,6 +43,14 @@ Where a doc and what we saw disagree, both are kept.
   `?session=<uuid>` in variant manifest URLs. v1.17.x does not do this.
 - Behind Caddy `handle_path /hls-proxy/*` the redirect `Location` lacks the `/hls-proxy` prefix and 404s. Fix is
   `header_down Location ^ /hls-proxy` in the `reverse_proxy` block; `handle_response` does not work there.
+- MediaMTX has no base path, so a proxy that keeps a prefix (`/hls/cam1/`) asks for a stream called `hls/cam1`
+  (404 `no stream is available on path 'hls/cam1'`). The same holds for WebRTC: the page loads for any name, but
+  `POST /NAME/whep` looks for the path. The WebRTC page address is `/NAME/` (no `?stream=`), and the page redirects
+  `/NAME` to `/NAME/` with a `Location` that starts with `/`. In the Rocky 9 Caddy block: `handle_path` cuts the prefix,
+  `header_down Location ^/ /hls/` puts it back, and `@missing status 404` with `handle_response` plus
+  `rewrite * {http.request.orig_uri}` tries the original path once more (a POST needs `request_buffers 64KB` on both
+  proxy lines, or the second try has no body and Caddy answers 502). ✅ verified Mon Nov 30, 2026 with Caddy 2.11.9
+  and MediaMTX 1.21.4 (`tests/test_rocky_caddy_streams_ops1560.py`, ops #1560).
 - Our share-link proxy must not keep cookies: `urllib.request.urlopen` (no cookie jar) works, `requests` (with or
   without `Session`) keeps them across the redirect chain and breaks the variant manifest. Shipped in v2.0.8.
 - 📝 from our notes (`RELEASE-v2.0.5` to `v2.0.8`, `INFRA-TAK-CADDY-HLS-v1.18.md`). 📖 upstream API shape for `hls/muxers` and

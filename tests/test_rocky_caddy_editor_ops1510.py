@@ -396,8 +396,9 @@ class SiteBlock(unittest.TestCase):
 
     def test_streams_stay_and_the_editor_gets_everything_else(self):
         b = self.build_block()
-        self.assertIn('handle /hls/* {\n        reverse_proxy localhost:8888', b)
-        self.assertIn('handle /webrtc/* {\n        reverse_proxy localhost:8889', b)
+        # The prefix is cut off and the retry for a 404 is tested in test_rocky_caddy_streams_ops1560.py.
+        self.assertRegex(b, r'handle_path /hls/\* \{\n        reverse_proxy localhost:8888')
+        self.assertRegex(b, r'handle_path /webrtc/\* \{\n        reverse_proxy localhost:8889')
         self.assertIn('handle /metrics {\n        reverse_proxy localhost:9998', b)
         self.assertRegex(b, r'(?m)^    handle \{\n        reverse_proxy localhost:5000\n    \}$')
 
