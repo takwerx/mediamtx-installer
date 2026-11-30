@@ -473,7 +473,8 @@ if [ "$OLD_API_PROXY" = 1 ]; then
     echo ""
     echo "What changed on this server in this run:"
     echo "  - The MediaMTX API (port 9997) is no longer available at https://$DOMAIN/api/."
-    echo "    The web editor still reads it on this server. Nothing else we ship calls it at that address."
+    echo "    The web editor still reads the API on this server. Through that address MediaMTX answered"
+    echo "    \"not found\" to its API calls (it expects /v3/... and not /api/v3/...), so nothing should depend on it."
     echo "  - To go back to the old Caddyfile: cp ${CADDYFILE_BACKUP:-<the backup named above>} /etc/caddy/Caddyfile && systemctl reload caddy"
 fi
 
