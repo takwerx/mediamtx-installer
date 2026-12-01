@@ -384,6 +384,15 @@ echo "=========================================="
 
 # Which sites this block serves (ops #1510):
 #  - /hls/*, /webrtc/* and /metrics go to MediaMTX, as before.
+#  - /hls and /webrtc are cut off before MediaMTX sees the path (ops #1560): MediaMTX has no base path,
+#    so with the prefix kept, /hls/cam1/ asked for a stream called "hls/cam1". Its redirects start with
+#    "/", so Location gets the prefix put back. If the cut path gives 404 (no such stream) or 401 (MediaMTX
+#    checks the HLS session before it looks for the path, and the session belongs to "hls/cam1"), the
+#    original path is tried once more, so a stream that was named "hls/cam1" to get around the old
+#    behaviour still plays in a real player.
+#    WebRTC has no second try: its offer is a POST, and a POST body cannot be sent twice through this
+#    retry (the second try arrived empty, "no ice-ufrag"). A stream named "webrtc/cam1" is now at
+#    /webrtc/webrtc/cam1/.
 #  - everything else goes to the web editor, the way the Ubuntu script does it (the editor has its own
 #    login and its own /api/ paths). With no editor installed, the one-line default page stays.
 #  - the MediaMTX API (port 9997) is NOT proxied: the web editor reads it on this server, and nothing
@@ -401,14 +410,23 @@ fi
 
 MEDIAMTX_CADDY_BLOCK="# MediaMTX Configuration
 $DOMAIN {
-    # HLS streams
-    handle /hls/* {
-        reverse_proxy localhost:8888
+    # HLS streams: https://DOMAIN/hls/NAME/index.m3u8 plays the stream called NAME.
+    handle_path /hls/* {
+        reverse_proxy localhost:8888 {
+            header_down Location ^/ /hls/
+            @missing status 401 404
+            handle_response @missing {
+                rewrite * {http.request.orig_uri}
+                reverse_proxy localhost:8888
+            }
+        }
     }
 
-    # WebRTC HTTP
-    handle /webrtc/* {
-        reverse_proxy localhost:8889
+    # WebRTC HTTP: https://DOMAIN/webrtc/NAME/ plays the stream called NAME.
+    handle_path /webrtc/* {
+        reverse_proxy localhost:8889 {
+            header_down Location ^/ /webrtc/
+        }
     }
 
     # Metrics (if enabled)
@@ -493,7 +511,7 @@ fi
 echo ""
 echo "HTTPS Endpoints:"
 echo "  - HLS:     https://$DOMAIN/hls/[stream-name]/index.m3u8"
-echo "  - WebRTC:  https://$DOMAIN/webrtc/?stream=[stream-name]"
+echo "  - WebRTC:  https://$DOMAIN/webrtc/[stream-name]/"
 echo ""
 echo "Direct Streaming (no HTTPS - for apps like VLC/OBS):"
 echo "  - RTSP:    rtsp://<server-ip>:8554/[stream-name]"
