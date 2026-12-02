@@ -17,7 +17,7 @@ import sys
 import tempfile
 import unittest
 from unittest import mock
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from test_download_pins import load_editor  # noqa: E402
@@ -41,8 +41,9 @@ def mediamtx_api(paths, readers_list=None, calls=None):
         if url.endswith('/v3/paths/list'):
             return FakeResp({'itemCount': len(paths), 'pageCount': 1,
                              'items': [dict(p, name=n) for n, p in paths.items()]})
-        if url.endswith('/v3/paths/readers/list'):
-            items = (readers_list or {}).get(params['path'], [])
+        if '/v3/paths/readers/list' in url:
+            path = unquote(parse_qs(urlparse(url).query)['path'][0])
+            items = (readers_list or {}).get(path, [])
             return FakeResp({'itemCount': len(items), 'pageCount': 1, 'items': items})
         prefix = '/v3/paths/get/'
         if prefix in url:
@@ -131,7 +132,7 @@ class StreamListTest(Base):
         got = self.streams(paths, calls=calls)
         self.assertEqual(got['cam1']['readers'], 2)
         self.assertEqual(got['cam1']['reader_breakdown'], {'RTSP': 1, 'HLS': 1})
-        self.assertFalse([c for c in calls if c[0].endswith('/readers/list')],
+        self.assertFalse([c for c in calls if '/readers/list' in c[0]],
                          'the readers list in the answer is enough, no second call')
 
     def test_mediamtx_1_21_readers_list_only(self):
@@ -145,21 +146,21 @@ class StreamListTest(Base):
         got = self.streams({'cam1': {'ready': True, 'readerCount': 0}}, calls=calls)
         self.assertEqual(got['cam1']['readers'], 0)
         self.assertEqual(got['cam1']['reader_breakdown'], {})
-        self.assertFalse([c for c in calls if c[0].endswith('/readers/list')])
+        self.assertFalse([c for c in calls if '/readers/list' in c[0]])
 
     def test_readers_endpoint_asked_for_the_right_path(self):
         calls = []
         self.streams({'cam1': {'ready': True, 'readerCount': 1}}, {'cam1': [reader('srtConn')]}, calls)
-        asked = [c for c in calls if c[0].endswith('/v3/paths/readers/list')]
+        asked = [c for c in calls if '/v3/paths/readers/list' in c[0]]
         self.assertEqual(len(asked), 1)
-        self.assertEqual(asked[0][1]['path'], 'cam1')
+        self.assertEqual(parse_qs(urlparse(asked[0][0]).query)['path'], ['cam1'])
 
     def test_readers_endpoint_down_keeps_the_count(self):
         paths = {'cam1': {'ready': True, 'readerCount': 2}}
         base_get = mediamtx_api(paths)
 
         def get(url, *a, **kw):
-            if url.endswith('/readers/list'):
+            if '/readers/list' in url:
                 raise OSError('connection refused')
             return base_get(url, *a, **kw)
         with mock.patch('requests.get', get):

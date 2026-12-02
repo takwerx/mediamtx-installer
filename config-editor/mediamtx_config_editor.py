@@ -10348,13 +10348,10 @@ def path_reader_items(path_item, path_name):
     if path_reader_count(path_item) <= 0:
         return []
     try:
-        import requests
-        response = requests.get('http://localhost:9997/v3/paths/readers/list',
-                                params={'path': path_name, 'itemsPerPage': 100},
-                                auth=('any', ''), timeout=1)
-        if response.status_code == 200:
-            items = response.json().get('items') or []
-            return [r for r in items if isinstance(r, dict)]
+        # _mtx_api_get holds the API address (infra-TAK's overlay rewrites it in one place)
+        answer = _mtx_api_get('/v3/paths/readers/list?path=' + quote(path_name, safe='') + '&itemsPerPage=100')
+        if isinstance(answer, dict):
+            return [r for r in (answer.get('items') or []) if isinstance(r, dict)]
     except Exception:
         pass
     return []
