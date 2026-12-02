@@ -43,11 +43,38 @@ Where a doc and what we saw disagree, both are kept.
   `?session=<uuid>` in variant manifest URLs. v1.17.x does not do this.
 - Behind Caddy `handle_path /hls-proxy/*` the redirect `Location` lacks the `/hls-proxy` prefix and 404s. Fix is
   `header_down Location ^ /hls-proxy` in the `reverse_proxy` block; `handle_response` does not work there.
+- MediaMTX has no base path, so a proxy that keeps a prefix (`/hls/cam1/`) asks for a stream called `hls/cam1`
+  (404 `no stream is available on path 'hls/cam1'`). The same holds for WebRTC: the page loads for any name, but
+  `POST /NAME/whep` looks for the path. The WebRTC page address is `/NAME/` (no `?stream=`), and the page redirects
+  `/NAME` to `/NAME/` with a `Location` that starts with `/`. In the Rocky 9 Caddy block: `handle_path` cuts the prefix,
+  `header_down Location ^/ /hls/` puts it back, and `@missing status 404` with `handle_response` plus
+  `rewrite * {http.request.orig_uri}` tries the original path once more for HLS. The retry must match 401 as well as
+  404: MediaMTX checks the HLS session cookie before it looks for the path, so a variant playlist of a stream called
+  `hls/cam1` asked for as `cam1` gets 401 `session not found`. Do not retry WebRTC this way: the WHEP offer is a POST
+  and the second try reached real MediaMTX with an empty body (`SetRemoteDescription called with no ice-ufrag`), even
+  with `request_buffers` on both proxy lines. ✅ verified Mon Nov 30, 2026 with Caddy 2.11.9 and MediaMTX 1.21.4,
+  HLS and WebRTC played in real Chrome (`tests/test_rocky_caddy_streams_ops1560.py`, ops #1560).
 - Our share-link proxy must not keep cookies: `urllib.request.urlopen` (no cookie jar) works, `requests` (with or
   without `Session`) keeps them across the redirect chain and breaks the variant manifest. Shipped in v2.0.8.
 - 📝 from our notes (`RELEASE-v2.0.5` to `v2.0.8`, `INFRA-TAK-CADDY-HLS-v1.18.md`). 📖 upstream API shape for `hls/muxers` and
   `hls/sessions` exists at v1.21.3. The cookie behaviour itself is not in upstream docs we could find; it was learned
   on boxes.
+- **A cold Low-Latency muxer starts its playlist with `gap.mp4` placeholders, and MediaMTX answers 401 for them.** When a request
+  creates the muxer (no reader for `hlsMuxerCloseAfter`, default 60 s, with `hlsAlwaysRemux: no`), the first playlist holds
+  `#EXT-X-GAP` + `gap.mp4` lines for the slots that have no video yet (6 of 7 in the runs below). `gap.mp4` has no `?session=` in
+  its URL, so MediaMTX answers `401 {"status":"error","error":"session not found"}`. Through the editor's share-link proxy that
+  is `502 HTTP Error 401: Unauthorized`. A player skips a GAP line. The real parts and the real segment (their URLs carry
+  `?session=`) answer 200 on the first request. A check that takes the first non-`#` line of a cold playlist as "the first
+  segment" sees 401 again and again until the gap lines are gone from the playlist (the T&E saw the third try, about 6 s in): that
+  is a test artifact, not a share-link fault. Take a line that has `?session=`, or the first `#EXT-X-PART`, instead.
+  ✅ verified 2026-11-27 (ops #1432) on a throwaway Rocky 9.9 box (SELinux Enforcing), MediaMTX v1.21.4, editor v2.1.22-dev,
+  upstream's default config (`hlsVariant: lowLatency`, `hlsAlwaysRemux: false`): after 75 s with no reader (journal: muxer
+  destroyed, then created), real Chrome (hls.js, WebRTC off) played the share link 3 of 3 times, first frame at 3.8 s to 4.3 s,
+  13 to 17 answers each with no error status, and it never asked for `gap.mp4`. A script on the same box got 401 for `gap.mp4`
+  and 200 for the first part and the first real segment of one playlist.
+- ⚠️ Why Ubuntu did not show it: 📖 the Ubuntu installer writes `hlsVariant: mpegts` and `hlsAlwaysRemux: yes` (the muxer never goes
+  idle), and Rocky copies upstream's default config. Not run: Ubuntu with `hlsAlwaysRemux: no`, or the editor's LAN preset. We
+  assume they behave like Rocky. Not run: the iOS native player or any player other than hls.js.
 
 ### 1.4 Config keys the editor reads and writes (`/usr/local/etc/mediamtx.yml`)
 - 📖 source-checked 2026-10-31: `apiAddress`, `authMethod`, `authInternalUsers`, `authHTTPAddress`, `hlsVariant`,

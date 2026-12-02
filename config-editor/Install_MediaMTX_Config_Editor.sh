@@ -405,6 +405,11 @@ if systemctl is-active --quiet mediamtx-webeditor; then
     echo "=========================================="
     echo ""
     echo "  Web Editor: http://<your-server-ip>:5000"
+    if [ "$RERUN" != "1" ]; then
+        echo "    Port 5000 is open to everyone. To limit it, put a private address or 127.0.0.1 in"
+        echo "    WEB_IP in /etc/mediamtxmanager/config, or restrict the port in your firewall."
+        echo "    (The Caddy script does this for you when HTTPS works.)"
+    fi
     echo ""
     if [ -n "$ADMIN_PW" ]; then
         echo "  First Login (shown once, write it down):"

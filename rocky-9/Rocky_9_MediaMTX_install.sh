@@ -434,8 +434,8 @@ else
     # Browsers may not call the Control API from other origins (CSRF).
     sed -i -E 's/^apiAllowOrigins:.*/apiAllowOrigins: []/' "$CFG"
     # The web editor's Active Streams reads the Control API, which upstream ships
-    # off. Turn it on for localhost only: the firewall doesn't open 9997 and the
-    # Caddy /api/ proxy reaches it on localhost.
+    # off. Turn it on for localhost only: the firewall doesn't open 9997 and only
+    # the editor on this server reads it (the Caddy script does not put it on the public name).
     sed -i -E 's/^api:.*/api: true/; s/^apiAddress:.*/apiAddress: 127.0.0.1:9997/' "$CFG"
     if ! grep -qx 'api: true' "$CFG" || ! grep -qx 'apiAddress: 127.0.0.1:9997' "$CFG"; then
         echo "WARNING: could not enable the MediaMTX API; the web editor's Active Streams won't work"

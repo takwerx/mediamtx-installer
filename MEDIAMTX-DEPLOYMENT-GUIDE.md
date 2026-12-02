@@ -200,6 +200,28 @@ sudo ./ubuntu-22.04/Ubuntu_22.04_Install_MediaMTX_Caddy.sh
 
 **After Caddy:** Access web editor at `https://yourdomain.com`
 
+**Port 5000 after Caddy (Ubuntu and Rocky 9).** When HTTPS works, the script moves the web editor to `127.0.0.1` (it writes
+`WEB_IP=127.0.0.1` in `/etc/mediamtxmanager/config` and restarts the editor) and closes port 5000 in `ufw`, so only the
+HTTPS address reaches it. It leaves everything as it is when `WEB_IP` is already set, when the web editor is too old to
+read the settings file, or when HTTPS does not answer. To undo it: remove the `WEB_IP=127.0.0.1` line from the settings
+file, run `sudo systemctl restart mediamtx-webeditor` and `sudo ufw allow 5000/tcp`.
+
+On Rocky 9 the script closes the plain `5000/tcp` port of the `public` zone in `firewalld` (now and after a reboot,
+no reload). A rich rule or a rule that names a source address is left alone. To undo it, run
+`sudo firewall-cmd --zone=public --add-port=5000/tcp` and the same with `--permanent`.
+
+**What the Rocky 9 Caddy site sends where.** `/hls/*`, `/webrtc/*` and `/metrics` go to MediaMTX. Everything else,
+including the editor's own `/api/` paths, goes to the web editor (it has its own sign-in). The MediaMTX Control API
+(port 9997) is not on the public name: the old `https://yourdomain.com/api/` line of the Rocky script is gone. The
+web editor reads that API on the server itself. A re-run of the script says so when it replaces an old block, and the
+old Caddyfile is kept as `/etc/caddy/Caddyfile.backup.DATE`.
+
+The stream addresses on the Rocky 9 Caddy name use the plain stream name: `https://yourdomain.com/hls/NAME/index.m3u8`
+and `https://yourdomain.com/webrtc/NAME/` play the stream called `NAME`. (Before this change the site asked MediaMTX
+for a stream called `hls/NAME`, so the printed address gave 404.) An HLS stream you named `hls/NAME` to get around
+that still plays at the same address. A WebRTC stream you named `webrtc/NAME` is now at
+`https://yourdomain.com/webrtc/webrtc/NAME/`. Boxes that ran an older script keep the old behaviour until the script is run again.
+
 ---
 
 ## Post-Installation
@@ -485,9 +507,10 @@ BACKUP_DIRECTORY=/usr/local/etc/mediamtx_backups
   prints a warning to its log: `journalctl -u mediamtx-webeditor -n 50`.
 - If you edited the listen line or the two paths inside `mediamtx_config_editor.py` before, the first start after an
   update copies those edits into the settings file. Check the file after the update.
-- If Caddy runs on the same server, keep `WEB_IP` at `127.0.0.1` or `0.0.0.0`: Caddy sends visitors to `localhost`.
-- The firewall is separate. The installer opens port 5000 once, on the first install. Close or limit it yourself
-  (`ufw`, `firewall-cmd`) if only a private network should reach it.
+- If Caddy runs on the same server, keep `WEB_IP` at `127.0.0.1` or `0.0.0.0`: Caddy sends visitors to `localhost`. The Caddy scripts (Ubuntu and Rocky 9) set `127.0.0.1` for you once HTTPS works.
+- The firewall is separate. The installer opens port 5000 to everyone once, on the first install, and prints a line about
+  it. Close or limit it yourself (`ufw`, `firewall-cmd`) if only a private network should reach it. The Caddy scripts
+  close the `5000/tcp` rule for you when they move the editor to `127.0.0.1` (`ufw` on Ubuntu, `firewalld` on Rocky 9).
 - infra-TAK sets the editor's address and port itself. Leave `WEB_IP` and `WEB_PORT` unset there.
 - Rollback in the editor's Versions tab: a version from before this file exists gets your settings written into its own
   file, so the address does not change.
