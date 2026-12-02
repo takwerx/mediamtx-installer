@@ -2568,7 +2568,7 @@ HTML_TEMPLATE = '''
                             window.history.replaceState({}, '', url);
                         }, 500);
                     }
-                }, {{ 15000 if message_type == 'danger' else 3000 }});
+                }, {{ 15000 if message_type in ('danger', 'warning') else 3000 }});
             </script>
             {% endif %}
             
@@ -10301,6 +10301,65 @@ def is_valid_stream_name(name):
     return bool(STREAM_NAME_RE.match(name or '')) and not any(s in ('.', '..') for s in name.split('/'))
 
 
+READER_TYPE_NAMES = {
+    'hlsMuxer': 'HLS', 'hlsSession': 'HLS',
+    'rtspSession': 'RTSP', 'rtspConn': 'RTSP',
+    'rtspsSession': 'RTSPS', 'rtspsConn': 'RTSPS',
+    'rtmpConn': 'RTMP', 'rtmpsConn': 'RTMPS',
+    'webRTCSession': 'WebRTC', 'srtConn': 'SRT', 'moqSession': 'MoQ',
+}
+
+
+def reader_type_name(reader_type):
+    """Short viewer-type label for a MediaMTX reader type (names differ between 1.21 and 1.22)."""
+    return READER_TYPE_NAMES.get(reader_type) or str(reader_type or 'unknown').upper()
+
+
+def path_reader_count(path_item):
+    """Number of readers on a MediaMTX path item (a /v3/paths/list or /v3/paths/get answer).
+
+    MediaMTX 1.22.0 adds `readerCount` and deprecates the `readers` list (no removal
+    version given). Use `readerCount` when it is there, else the old field: a list
+    (count it) or a plain number (older answers). ops #1648.
+    """
+    if not isinstance(path_item, dict):
+        return 0
+    count = path_item.get('readerCount')
+    if isinstance(count, int) and not isinstance(count, bool):
+        return max(0, count)
+    readers = path_item.get('readers')
+    if isinstance(readers, list):
+        return len(readers)
+    if isinstance(readers, int) and not isinstance(readers, bool):
+        return max(0, readers)
+    return 0
+
+
+def path_reader_items(path_item, path_name):
+    """The readers on a path as a list of {'type': ...} dicts, for the viewer breakdown.
+
+    Takes the `readers` list from the answer when MediaMTX still sends it. When it does
+    not (the field is deprecated since 1.22.0) and the path has readers, asks
+    /v3/paths/readers/list for the first page. Any failure gives an empty list: the
+    count still shows, only the breakdown by type is missing.
+    """
+    if isinstance(path_item, dict) and isinstance(path_item.get('readers'), list):
+        return [r for r in path_item['readers'] if isinstance(r, dict)]
+    if path_reader_count(path_item) <= 0:
+        return []
+    try:
+        import requests
+        response = requests.get('http://localhost:9997/v3/paths/readers/list',
+                                params={'path': path_name, 'itemsPerPage': 100},
+                                auth=('any', ''), timeout=1)
+        if response.status_code == 200:
+            items = response.json().get('items') or []
+            return [r for r in items if isinstance(r, dict)]
+    except Exception:
+        pass
+    return []
+
+
 @app.route('/api/streams')
 @login_required
 def api_streams():
@@ -10362,35 +10421,14 @@ def api_streams():
                             detail_data = detail_response.json()
                             
                             # Get reader count and breakdown by type
-                            readers_data = detail_data.get('readers', [])
-                            if isinstance(readers_data, list):
-                                stream_info['readers'] = len(readers_data)
-                                
-                                # Count readers by type
-                                reader_breakdown = {}
-                                for reader in readers_data:
-                                    reader_type = reader.get('type', 'unknown')
-                                    # Simplify type names
-                                    if reader_type == 'hlsMuxer':
-                                        type_name = 'HLS'
-                                    elif reader_type == 'rtspSession':
-                                        type_name = 'RTSP'
-                                    elif reader_type == 'rtmpConn':
-                                        type_name = 'RTMP'
-                                    elif reader_type == 'webRTCSession':
-                                        type_name = 'WebRTC'
-                                    elif reader_type == 'srtConn':
-                                        type_name = 'SRT'
-                                    else:
-                                        type_name = reader_type.upper()
-                                    
-                                    reader_breakdown[type_name] = reader_breakdown.get(type_name, 0) + 1
-                                
-                                stream_info['reader_breakdown'] = reader_breakdown
-                            else:
-                                stream_info['readers'] = readers_data
-                                stream_info['reader_breakdown'] = {}
-                            
+                            # MediaMTX 1.22.0+ sends readerCount; the readers list is deprecated (ops #1648)
+                            stream_info['readers'] = path_reader_count(detail_data)
+                            reader_breakdown = {}
+                            for reader in path_reader_items(detail_data, path_name):
+                                type_name = reader_type_name(reader.get('type', 'unknown'))
+                                reader_breakdown[type_name] = reader_breakdown.get(type_name, 0) + 1
+                            stream_info['reader_breakdown'] = reader_breakdown
+
                             # Check for live/ path readers (subtract 1 for FFmpeg)
                             # Only query if the live/ path actually exists
                             live_path_name = f'live/{path_name}'
@@ -10399,31 +10437,14 @@ def api_streams():
                                     live_response = requests.get(f'http://localhost:9997/v3/paths/get/{live_path_name}', timeout=1)
                                     if live_response.status_code == 200:
                                         live_data = live_response.json()
-                                        live_readers = live_data.get('readers', [])
-                                        if isinstance(live_readers, list):
-                                            # Subtract 1 for internal FFmpeg, don't go below 0
-                                            live_count = max(0, len(live_readers) - 1)
-                                            if live_count > 0:
-                                                stream_info['readers'] += live_count
-                                                # Add to breakdown
-                                                for reader in live_readers[:-1]:  # Skip last one (FFmpeg)
-                                                    reader_type = reader.get('type', 'unknown')
-                                                    if reader_type == 'rtspSession':
-                                                        type_name = 'RTSP'
-                                                    elif reader_type == 'hlsMuxer':
-                                                        type_name = 'HLS'
-                                                    elif reader_type == 'rtmpConn':
-                                                        type_name = 'RTMP'
-                                                    elif reader_type == 'webRTCSession':
-                                                        type_name = 'WebRTC'
-                                                    elif reader_type == 'srtConn':
-                                                        type_name = 'SRT'
-                                                    else:
-                                                        type_name = reader_type.upper()
-                                                    
-                                                    if 'reader_breakdown' not in stream_info:
-                                                        stream_info['reader_breakdown'] = {}
-                                                    stream_info['reader_breakdown'][type_name] = stream_info['reader_breakdown'].get(type_name, 0) + 1
+                                        # Subtract 1 for internal FFmpeg, don't go below 0
+                                        live_count = max(0, path_reader_count(live_data) - 1)
+                                        if live_count > 0:
+                                            stream_info['readers'] += live_count
+                                            # Add to breakdown
+                                            for reader in path_reader_items(live_data, live_path_name)[:-1]:  # Skip last one (FFmpeg)
+                                                type_name = reader_type_name(reader.get('type', 'unknown'))
+                                                stream_info['reader_breakdown'][type_name] = stream_info['reader_breakdown'].get(type_name, 0) + 1
                                 except:
                                     pass
                             
@@ -11771,6 +11792,42 @@ def get_yaml():
     except Exception as e:
         return f"Error reading YAML: {str(e)}", 500
 
+def mediamtx_122_config_warnings(config):
+    """Warnings for path settings that MediaMTX 1.22.0 and newer refuse at start (ops #1648).
+
+    Seen on a 1.22.0 box: a `sourceRedirect` or `fallback` that carries `user:password@`, and a
+    redirect whose scheme is not lowercase (`RTSP://...`). MediaMTX stops with an error; the
+    editor's Upgrade rolls back by itself in that case. The save still goes through (older
+    MediaMTX accepts these values); this only tells the operator before the next upgrade.
+    Returns a list of short sentences, empty when nothing is found. Never raises.
+    """
+    warnings = []
+    try:
+        sections = []
+        if isinstance(config, dict):
+            if isinstance(config.get('pathDefaults'), dict):
+                sections.append(('pathDefaults', config['pathDefaults']))
+            if isinstance(config.get('paths'), dict):
+                sections.extend((str(name), conf) for name, conf in config['paths'].items()
+                                if isinstance(conf, dict))
+        for label, conf in sections:
+            for key in ('sourceRedirect', 'fallback'):
+                value = conf.get(key)
+                if not isinstance(value, str) or '://' not in value:
+                    continue
+                scheme, rest = value.split('://', 1)
+                netloc = rest.split('/', 1)[0].split('?', 1)[0]
+                if '@' in netloc:
+                    warnings.append(f'{label}: {key} has a user name or password in it. '
+                                    'MediaMTX 1.22.0 and newer refuse to start with this.')
+                if scheme != scheme.lower():
+                    warnings.append(f'{label}: {key} has an upper case scheme ({scheme}://). '
+                                    'MediaMTX 1.22.0 and newer refuse to start with this; write it in lower case.')
+    except Exception:
+        return []
+    return warnings
+
+
 @app.route('/save_yaml', methods=['POST'])
 @admin_required
 def save_yaml():
@@ -11780,8 +11837,8 @@ def save_yaml():
     try:
         # Validate YAML
         from io import StringIO
-        yaml.load(StringIO(yaml_content))
-        
+        parsed = yaml.load(StringIO(yaml_content))
+
         # Create backup
         backup_file = os.path.join(BACKUP_DIR, f'mediamtx.yml.{datetime.now().strftime("%Y%m%d_%H%M%S")}')
         subprocess.run(['cp', CONFIG_FILE, backup_file], check=True)
@@ -11789,22 +11846,30 @@ def save_yaml():
         # Save new content (preserves all comments and formatting)
         with open(CONFIG_FILE, 'w') as f:
             f.write(yaml_content)
-        
+
+        warnings = mediamtx_122_config_warnings(parsed)
+        if warnings:
+            text = 'YAML saved, but ' + ' '.join(warnings)
+            return redirect(f'/?message={quote(text)}&message_type=warning&tab={tab}')
         return redirect(f'/?message=YAML saved successfully&message_type=success&tab={tab}')
     except Exception as e:
-        return redirect(f'/?message=Invalid YAML syntax: {str(e)}&message_type=danger&tab={tab}')
+        return redirect(f'/?message=Invalid YAML syntax: {quote(str(e))}&message_type=danger&tab={tab}')
 
 @app.route('/validate_yaml', methods=['POST'])
 @login_required
 def validate_yaml():
     yaml_content = request.form.get('yaml_content')
-    
+
     try:
         from io import StringIO
-        yaml.load(StringIO(yaml_content))
+        parsed = yaml.load(StringIO(yaml_content))
+        warnings = mediamtx_122_config_warnings(parsed)
+        if warnings:
+            text = 'YAML syntax is valid, but ' + ' '.join(warnings)
+            return redirect(f'/?message={quote(text)}&message_type=warning&tab=advanced')
         return redirect('/?message=YAML syntax is valid ✓&message_type=success&tab=advanced')
     except Exception as e:
-        return redirect(f'/?message=Invalid YAML syntax: {str(e)}&message_type=danger&tab=advanced')
+        return redirect(f'/?message=Invalid YAML syntax: {quote(str(e))}&message_type=danger&tab=advanced')
 
 @app.route('/service/<action>', methods=['POST'])
 @admin_required
@@ -18216,13 +18281,8 @@ def get_dashboard_metrics():
                         path_name = path.get('name', '')
                         if path_name.startswith('live/'):
                             stream_name = path_name[5:]  # Remove 'live/' prefix
-                            readers_data = path.get('readers', [])
-                            if isinstance(readers_data, list):
-                                # Subtract 1 for internal FFmpeg reader
-                                live_readers = max(0, len(readers_data) - 1)
-                                live_paths[stream_name] = live_readers
-                            else:
-                                live_paths[stream_name] = max(0, (readers_data or 0) - 1)
+                            # Subtract 1 for internal FFmpeg reader (readerCount on 1.22.0+, ops #1648)
+                            live_paths[stream_name] = max(0, path_reader_count(path) - 1)
                     
                     # Process main paths and add live/ viewers
                     all_names = {p.get('name', '') for p in paths_data['items']}
@@ -18233,13 +18293,8 @@ def get_dashboard_metrics():
                             # Count streams that are ready (have active source)
                             if path.get('ready', False):
                                 active_streams += 1
-                                readers_data = path.get('readers', [])
-                                # readers can be a list (count length) or int (use directly)
-                                if isinstance(readers_data, list):
-                                    readers = len(readers_data)
-                                else:
-                                    readers = readers_data or 0
-                                
+                                readers = path_reader_count(path)
+
                                 # Add live/ viewers (minus FFmpeg)
                                 if path_name in live_paths:
                                     readers += live_paths[path_name]
