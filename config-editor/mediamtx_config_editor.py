@@ -14249,19 +14249,55 @@ def venv_refresh_needed(prefix=None, version_info=None, euid=None, have_dnf=None
     if state.get('status') == 'failed' and now - float(state.get('time', 0)) < VENV_REFRESH_RETRY_SECONDS:
         return False
     # A rebuild that finished for this version and still shows other packages must not loop on every start.
-    if state.get('status') == 'done' and state.get('version') == CURRENT_VERSION \
+    # 'skipped' is the same for a start that found nothing to rebuild (ops #1601).
+    if state.get('status') in ('done', 'skipped') and state.get('version') == CURRENT_VERSION \
             and tuple(version_info[:2]) >= VENV_REFRESH_MIN_PYTHON:
         return False
     return True
 
 
-def _venv_refresh_write_state(status, message):
+def _venv_refresh_write_state(status, message, version=None):
     try:
         with open(VENV_REFRESH_STATE, 'w') as f:
             json.dump({'status': status, 'message': message, 'time': time.time(),
-                       'version': CURRENT_VERSION}, f)
+                       'version': version or CURRENT_VERSION}, f)
     except Exception:
         pass
+
+
+def requirements_pins(text):
+    """The name==version pins of a requirements file, names in lower case (the same form as VENV_PINS)."""
+    return {m.group(1).lower(): m.group(2) for m in re.finditer(r'(?m)^([A-Za-z0-9_.-]+)==(\S+)', text or '')}
+
+
+def venv_refresh_for_rollback(backup_path, restored_version, prefix=None):
+    """The Rollback puts an older editor file back and leaves the venv as it is. If that file pins other
+    versions than the venv holds, it would try a rebuild at its first start, and the rebuild cannot pass: it
+    builds from the channel's requirements.txt (the newer pins) and then checks the venv against the older
+    file's own pins (ops #1601). When the venv matches the build being left, write the state that older
+    editors (v2.1.19 and up) already stop on: 'done' for their own version. Never raises."""
+    import sys
+    try:
+        prefix = sys.prefix if prefix is None else prefix
+        if os.path.realpath(prefix) != os.path.realpath(VENV_DIR):
+            return False
+        if venv_stale_packages():
+            return False  # the venv is behind the build being left: a rebuild is still due
+        with open(backup_path, 'r', encoding='utf-8', errors='replace') as f:
+            text = f.read()
+        block = re.search(r'(?m)^VENV_PINS\s*=\s*\{(.*?)\}', text, re.S)
+        if not block:
+            return False  # a build from before the pins: it only rebuilds a Python below 3.10
+        old_pins = dict(re.findall(r"""['"]([^'"]+)['"]\s*:\s*['"]([^'"]+)['"]""", block.group(1)))
+        differ = venv_stale_packages(pins=old_pins)
+        if not old_pins or not differ or not restored_version or restored_version == 'unknown':
+            return False
+        _venv_refresh_write_state('done', 'Rolled back to ' + restored_version + ': the venv keeps its other versions of '
+                                  + ', '.join(differ) + ' and this editor runs on them, so it does not rebuild.',
+                                  version=restored_version)
+        return True
+    except Exception:
+        return False
 
 
 def _venv_retarget(venv_dir, old_name, new_name):
@@ -14345,6 +14381,22 @@ def refresh_venv_to_newer_python(run=None, fetch=None, editor_file=None, old_pyt
             with open(dest, 'w') as f:
                 f.write(text)
 
+        # The check at the end holds the new venv to THIS file's pins. If the channel's requirements.txt lists
+        # other versions for them (the file is older than the channel: a Rollback put it back), a rebuild
+        # installs the channel's versions and can never pass. Stop before it builds anything (ops #1601).
+        with open(req_main) as f:
+            wanted = requirements_pins(f.read())
+        if set(VENV_PINS) <= set(wanted):
+            other = sorted(n for n in VENV_PINS if wanted[n] != VENV_PINS[n])
+            if other:
+                held = ', '.join(other) + ' (' + branch + ' lists ' + ', '.join(wanted[n] for n in other) \
+                    + '; this editor pins ' + ', '.join(VENV_PINS[n] for n in other) + ')'
+                if not venv_stale_packages(pins=wanted):
+                    return None, ('nothing to rebuild: the venv already holds the versions in the ' + branch
+                                  + ' requirements.txt, and this editor pins other versions of ' + held)
+                return False, ('the ' + branch + ' requirements.txt lists other versions than this editor pins, so a '
+                               'rebuild cannot match them: ' + held)
+
         shutil.rmtree(VENV_NEW_DIR, ignore_errors=True)
         r = run([py, '-m', 'venv', '--system-site-packages', VENV_NEW_DIR], capture_output=True, text=True, timeout=300)
         if r.returncode != 0:
@@ -14405,7 +14457,11 @@ def start_venv_refresh():
         print('venv refresh: ' + ('this venv runs Python below 3.10' if tuple(sys.version_info[:2]) < VENV_REFRESH_MIN_PYTHON
                                  else 'these packages are not the pinned versions: ' + ', '.join(stale)) + ', rebuilding the venv ...', flush=True)
         ok, msg = refresh_venv_to_newer_python()
-        if ok:
+        if ok is None:
+            # Nothing to rebuild (a Rollback put an older file back on a newer venv, ops #1601): not a failure.
+            _venv_refresh_write_state('skipped', msg)
+            print('venv refresh: ' + msg, flush=True)
+        elif ok:
             _venv_refresh_write_state('done', msg)
             print('✓ venv refresh: ' + msg + ' (restarting the editor onto it)', flush=True)
             schedule_editor_self_restart()
@@ -14548,6 +14604,10 @@ def rollback_webeditor():
         else:
             shutil.copy2(backup_path, webeditor_file)
             os.chmod(webeditor_file, 0o644)
+
+        # The older file may pin other package versions than the venv holds. Tell it not to try a rebuild
+        # that cannot pass (ops #1601). Never stops the rollback.
+        venv_refresh_for_rollback(backup_path, restored_version)
 
         # Restart onto the restored file (after the response goes out)
         restarted = schedule_editor_self_restart()
