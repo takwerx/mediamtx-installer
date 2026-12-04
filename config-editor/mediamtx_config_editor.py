@@ -40,7 +40,7 @@ def add_no_cache_headers(response):
     return response
 
 # Version - used by auto-update checker
-CURRENT_VERSION = "v2.1.23"
+CURRENT_VERSION = "v2.1.24"
 GITHUB_REPO = "takwerx/mediamtx-installer"
 GITHUB_RAW_URL = f"https://raw.githubusercontent.com/{GITHUB_REPO}/main/config-editor/mediamtx_config_editor.py"
 GITHUB_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
@@ -2568,7 +2568,7 @@ HTML_TEMPLATE = '''
                             window.history.replaceState({}, '', url);
                         }, 500);
                     }
-                }, {{ 15000 if message_type == 'danger' else 3000 }});
+                }, {{ 15000 if message_type in ('danger', 'warning') else 3000 }});
             </script>
             {% endif %}
             
@@ -10301,6 +10301,62 @@ def is_valid_stream_name(name):
     return bool(STREAM_NAME_RE.match(name or '')) and not any(s in ('.', '..') for s in name.split('/'))
 
 
+READER_TYPE_NAMES = {
+    'hlsMuxer': 'HLS', 'hlsSession': 'HLS',
+    'rtspSession': 'RTSP', 'rtspConn': 'RTSP',
+    'rtspsSession': 'RTSPS', 'rtspsConn': 'RTSPS',
+    'rtmpConn': 'RTMP', 'rtmpsConn': 'RTMPS',
+    'webRTCSession': 'WebRTC', 'srtConn': 'SRT', 'moqSession': 'MoQ',
+}
+
+
+def reader_type_name(reader_type):
+    """Short viewer-type label for a MediaMTX reader type (names differ between 1.21 and 1.22)."""
+    return READER_TYPE_NAMES.get(reader_type) or str(reader_type or 'unknown').upper()
+
+
+def path_reader_count(path_item):
+    """Number of readers on a MediaMTX path item (a /v3/paths/list or /v3/paths/get answer).
+
+    MediaMTX 1.22.0 adds `readerCount` and deprecates the `readers` list (no removal
+    version given). Use `readerCount` when it is there, else the old field: a list
+    (count it) or a plain number (older answers). ops #1648.
+    """
+    if not isinstance(path_item, dict):
+        return 0
+    count = path_item.get('readerCount')
+    if isinstance(count, int) and not isinstance(count, bool):
+        return max(0, count)
+    readers = path_item.get('readers')
+    if isinstance(readers, list):
+        return len(readers)
+    if isinstance(readers, int) and not isinstance(readers, bool):
+        return max(0, readers)
+    return 0
+
+
+def path_reader_items(path_item, path_name):
+    """The readers on a path as a list of {'type': ...} dicts, for the viewer breakdown.
+
+    Takes the `readers` list from the answer when MediaMTX still sends it. When it does
+    not (the field is deprecated since 1.22.0) and the path has readers, asks
+    /v3/paths/readers/list for the first page. Any failure gives an empty list: the
+    count still shows, only the breakdown by type is missing.
+    """
+    if isinstance(path_item, dict) and isinstance(path_item.get('readers'), list):
+        return [r for r in path_item['readers'] if isinstance(r, dict)]
+    if path_reader_count(path_item) <= 0:
+        return []
+    try:
+        # _mtx_api_get holds the API address (infra-TAK's overlay rewrites it in one place)
+        answer = _mtx_api_get('/v3/paths/readers/list?path=' + quote(path_name, safe='') + '&itemsPerPage=100')
+        if isinstance(answer, dict):
+            return [r for r in (answer.get('items') or []) if isinstance(r, dict)]
+    except Exception:
+        pass
+    return []
+
+
 @app.route('/api/streams')
 @login_required
 def api_streams():
@@ -10362,35 +10418,14 @@ def api_streams():
                             detail_data = detail_response.json()
                             
                             # Get reader count and breakdown by type
-                            readers_data = detail_data.get('readers', [])
-                            if isinstance(readers_data, list):
-                                stream_info['readers'] = len(readers_data)
-                                
-                                # Count readers by type
-                                reader_breakdown = {}
-                                for reader in readers_data:
-                                    reader_type = reader.get('type', 'unknown')
-                                    # Simplify type names
-                                    if reader_type == 'hlsMuxer':
-                                        type_name = 'HLS'
-                                    elif reader_type == 'rtspSession':
-                                        type_name = 'RTSP'
-                                    elif reader_type == 'rtmpConn':
-                                        type_name = 'RTMP'
-                                    elif reader_type == 'webRTCSession':
-                                        type_name = 'WebRTC'
-                                    elif reader_type == 'srtConn':
-                                        type_name = 'SRT'
-                                    else:
-                                        type_name = reader_type.upper()
-                                    
-                                    reader_breakdown[type_name] = reader_breakdown.get(type_name, 0) + 1
-                                
-                                stream_info['reader_breakdown'] = reader_breakdown
-                            else:
-                                stream_info['readers'] = readers_data
-                                stream_info['reader_breakdown'] = {}
-                            
+                            # MediaMTX 1.22.0+ sends readerCount; the readers list is deprecated (ops #1648)
+                            stream_info['readers'] = path_reader_count(detail_data)
+                            reader_breakdown = {}
+                            for reader in path_reader_items(detail_data, path_name):
+                                type_name = reader_type_name(reader.get('type', 'unknown'))
+                                reader_breakdown[type_name] = reader_breakdown.get(type_name, 0) + 1
+                            stream_info['reader_breakdown'] = reader_breakdown
+
                             # Check for live/ path readers (subtract 1 for FFmpeg)
                             # Only query if the live/ path actually exists
                             live_path_name = f'live/{path_name}'
@@ -10399,31 +10434,14 @@ def api_streams():
                                     live_response = requests.get(f'http://localhost:9997/v3/paths/get/{live_path_name}', timeout=1)
                                     if live_response.status_code == 200:
                                         live_data = live_response.json()
-                                        live_readers = live_data.get('readers', [])
-                                        if isinstance(live_readers, list):
-                                            # Subtract 1 for internal FFmpeg, don't go below 0
-                                            live_count = max(0, len(live_readers) - 1)
-                                            if live_count > 0:
-                                                stream_info['readers'] += live_count
-                                                # Add to breakdown
-                                                for reader in live_readers[:-1]:  # Skip last one (FFmpeg)
-                                                    reader_type = reader.get('type', 'unknown')
-                                                    if reader_type == 'rtspSession':
-                                                        type_name = 'RTSP'
-                                                    elif reader_type == 'hlsMuxer':
-                                                        type_name = 'HLS'
-                                                    elif reader_type == 'rtmpConn':
-                                                        type_name = 'RTMP'
-                                                    elif reader_type == 'webRTCSession':
-                                                        type_name = 'WebRTC'
-                                                    elif reader_type == 'srtConn':
-                                                        type_name = 'SRT'
-                                                    else:
-                                                        type_name = reader_type.upper()
-                                                    
-                                                    if 'reader_breakdown' not in stream_info:
-                                                        stream_info['reader_breakdown'] = {}
-                                                    stream_info['reader_breakdown'][type_name] = stream_info['reader_breakdown'].get(type_name, 0) + 1
+                                        # Subtract 1 for internal FFmpeg, don't go below 0
+                                        live_count = max(0, path_reader_count(live_data) - 1)
+                                        if live_count > 0:
+                                            stream_info['readers'] += live_count
+                                            # Add to breakdown
+                                            for reader in path_reader_items(live_data, live_path_name)[:-1]:  # Skip last one (FFmpeg)
+                                                type_name = reader_type_name(reader.get('type', 'unknown'))
+                                                stream_info['reader_breakdown'][type_name] = stream_info['reader_breakdown'].get(type_name, 0) + 1
                                 except:
                                     pass
                             
@@ -11771,6 +11789,42 @@ def get_yaml():
     except Exception as e:
         return f"Error reading YAML: {str(e)}", 500
 
+def mediamtx_122_config_warnings(config):
+    """Warnings for path settings that MediaMTX 1.22.0 and newer refuse at start (ops #1648).
+
+    Seen on a 1.22.0 box: a `sourceRedirect` or `fallback` that carries `user:password@`, and a
+    redirect whose scheme is not lowercase (`RTSP://...`). MediaMTX stops with an error; the
+    editor's Upgrade rolls back by itself in that case. The save still goes through (older
+    MediaMTX accepts these values); this only tells the operator before the next upgrade.
+    Returns a list of short sentences, empty when nothing is found. Never raises.
+    """
+    warnings = []
+    try:
+        sections = []
+        if isinstance(config, dict):
+            if isinstance(config.get('pathDefaults'), dict):
+                sections.append(('pathDefaults', config['pathDefaults']))
+            if isinstance(config.get('paths'), dict):
+                sections.extend((str(name), conf) for name, conf in config['paths'].items()
+                                if isinstance(conf, dict))
+        for label, conf in sections:
+            for key in ('sourceRedirect', 'fallback'):
+                value = conf.get(key)
+                if not isinstance(value, str) or '://' not in value:
+                    continue
+                scheme, rest = value.split('://', 1)
+                netloc = rest.split('/', 1)[0].split('?', 1)[0]
+                if '@' in netloc:
+                    warnings.append(f'{label}: {key} has a user name or password in it. '
+                                    'MediaMTX 1.22.0 and newer refuse to start with this.')
+                if scheme != scheme.lower():
+                    warnings.append(f'{label}: {key} has an upper case scheme ({scheme}://). '
+                                    'MediaMTX 1.22.0 and newer refuse to start with this; write it in lower case.')
+    except Exception:
+        return []
+    return warnings
+
+
 @app.route('/save_yaml', methods=['POST'])
 @admin_required
 def save_yaml():
@@ -11780,8 +11834,8 @@ def save_yaml():
     try:
         # Validate YAML
         from io import StringIO
-        yaml.load(StringIO(yaml_content))
-        
+        parsed = yaml.load(StringIO(yaml_content))
+
         # Create backup
         backup_file = os.path.join(BACKUP_DIR, f'mediamtx.yml.{datetime.now().strftime("%Y%m%d_%H%M%S")}')
         subprocess.run(['cp', CONFIG_FILE, backup_file], check=True)
@@ -11789,22 +11843,30 @@ def save_yaml():
         # Save new content (preserves all comments and formatting)
         with open(CONFIG_FILE, 'w') as f:
             f.write(yaml_content)
-        
+
+        warnings = mediamtx_122_config_warnings(parsed)
+        if warnings:
+            text = 'YAML saved, but ' + ' '.join(warnings)
+            return redirect(f'/?message={quote(text)}&message_type=warning&tab={tab}')
         return redirect(f'/?message=YAML saved successfully&message_type=success&tab={tab}')
     except Exception as e:
-        return redirect(f'/?message=Invalid YAML syntax: {str(e)}&message_type=danger&tab={tab}')
+        return redirect(f'/?message=Invalid YAML syntax: {quote(str(e))}&message_type=danger&tab={tab}')
 
 @app.route('/validate_yaml', methods=['POST'])
 @login_required
 def validate_yaml():
     yaml_content = request.form.get('yaml_content')
-    
+
     try:
         from io import StringIO
-        yaml.load(StringIO(yaml_content))
+        parsed = yaml.load(StringIO(yaml_content))
+        warnings = mediamtx_122_config_warnings(parsed)
+        if warnings:
+            text = 'YAML syntax is valid, but ' + ' '.join(warnings)
+            return redirect(f'/?message={quote(text)}&message_type=warning&tab=advanced')
         return redirect('/?message=YAML syntax is valid ✓&message_type=success&tab=advanced')
     except Exception as e:
-        return redirect(f'/?message=Invalid YAML syntax: {str(e)}&message_type=danger&tab=advanced')
+        return redirect(f'/?message=Invalid YAML syntax: {quote(str(e))}&message_type=danger&tab=advanced')
 
 @app.route('/service/<action>', methods=['POST'])
 @admin_required
@@ -14249,19 +14311,55 @@ def venv_refresh_needed(prefix=None, version_info=None, euid=None, have_dnf=None
     if state.get('status') == 'failed' and now - float(state.get('time', 0)) < VENV_REFRESH_RETRY_SECONDS:
         return False
     # A rebuild that finished for this version and still shows other packages must not loop on every start.
-    if state.get('status') == 'done' and state.get('version') == CURRENT_VERSION \
+    # 'skipped' is the same for a start that found nothing to rebuild (ops #1601).
+    if state.get('status') in ('done', 'skipped') and state.get('version') == CURRENT_VERSION \
             and tuple(version_info[:2]) >= VENV_REFRESH_MIN_PYTHON:
         return False
     return True
 
 
-def _venv_refresh_write_state(status, message):
+def _venv_refresh_write_state(status, message, version=None):
     try:
         with open(VENV_REFRESH_STATE, 'w') as f:
             json.dump({'status': status, 'message': message, 'time': time.time(),
-                       'version': CURRENT_VERSION}, f)
+                       'version': version or CURRENT_VERSION}, f)
     except Exception:
         pass
+
+
+def requirements_pins(text):
+    """The name==version pins of a requirements file, names in lower case (the same form as VENV_PINS)."""
+    return {m.group(1).lower(): m.group(2) for m in re.finditer(r'(?m)^([A-Za-z0-9_.-]+)==(\S+)', text or '')}
+
+
+def venv_refresh_for_rollback(backup_path, restored_version, prefix=None):
+    """The Rollback puts an older editor file back and leaves the venv as it is. If that file pins other
+    versions than the venv holds, it would try a rebuild at its first start, and the rebuild cannot pass: it
+    builds from the channel's requirements.txt (the newer pins) and then checks the venv against the older
+    file's own pins (ops #1601). When the venv matches the build being left, write the state that older
+    editors (v2.1.19 and up) already stop on: 'done' for their own version. Never raises."""
+    import sys
+    try:
+        prefix = sys.prefix if prefix is None else prefix
+        if os.path.realpath(prefix) != os.path.realpath(VENV_DIR):
+            return False
+        if venv_stale_packages():
+            return False  # the venv is behind the build being left: a rebuild is still due
+        with open(backup_path, 'r', encoding='utf-8', errors='replace') as f:
+            text = f.read()
+        block = re.search(r'(?m)^VENV_PINS\s*=\s*\{(.*?)\}', text, re.S)
+        if not block:
+            return False  # a build from before the pins: it only rebuilds a Python below 3.10
+        old_pins = dict(re.findall(r"""['"]([^'"]+)['"]\s*:\s*['"]([^'"]+)['"]""", block.group(1)))
+        differ = venv_stale_packages(pins=old_pins)
+        if not old_pins or not differ or not restored_version or restored_version == 'unknown':
+            return False
+        _venv_refresh_write_state('done', 'Rolled back to ' + restored_version + ': the venv keeps its other versions of '
+                                  + ', '.join(differ) + ' and this editor runs on them, so it does not rebuild.',
+                                  version=restored_version)
+        return True
+    except Exception:
+        return False
 
 
 def _venv_retarget(venv_dir, old_name, new_name):
@@ -14345,6 +14443,22 @@ def refresh_venv_to_newer_python(run=None, fetch=None, editor_file=None, old_pyt
             with open(dest, 'w') as f:
                 f.write(text)
 
+        # The check at the end holds the new venv to THIS file's pins. If the channel's requirements.txt lists
+        # other versions for them (the file is older than the channel: a Rollback put it back), a rebuild
+        # installs the channel's versions and can never pass. Stop before it builds anything (ops #1601).
+        with open(req_main) as f:
+            wanted = requirements_pins(f.read())
+        if set(VENV_PINS) <= set(wanted):
+            other = sorted(n for n in VENV_PINS if wanted[n] != VENV_PINS[n])
+            if other:
+                held = ', '.join(other) + ' (' + branch + ' lists ' + ', '.join(wanted[n] for n in other) \
+                    + '; this editor pins ' + ', '.join(VENV_PINS[n] for n in other) + ')'
+                if not venv_stale_packages(pins=wanted):
+                    return None, ('nothing to rebuild: the venv already holds the versions in the ' + branch
+                                  + ' requirements.txt, and this editor pins other versions of ' + held)
+                return False, ('the ' + branch + ' requirements.txt lists other versions than this editor pins, so a '
+                               'rebuild cannot match them: ' + held)
+
         shutil.rmtree(VENV_NEW_DIR, ignore_errors=True)
         r = run([py, '-m', 'venv', '--system-site-packages', VENV_NEW_DIR], capture_output=True, text=True, timeout=300)
         if r.returncode != 0:
@@ -14405,7 +14519,11 @@ def start_venv_refresh():
         print('venv refresh: ' + ('this venv runs Python below 3.10' if tuple(sys.version_info[:2]) < VENV_REFRESH_MIN_PYTHON
                                  else 'these packages are not the pinned versions: ' + ', '.join(stale)) + ', rebuilding the venv ...', flush=True)
         ok, msg = refresh_venv_to_newer_python()
-        if ok:
+        if ok is None:
+            # Nothing to rebuild (a Rollback put an older file back on a newer venv, ops #1601): not a failure.
+            _venv_refresh_write_state('skipped', msg)
+            print('venv refresh: ' + msg, flush=True)
+        elif ok:
             _venv_refresh_write_state('done', msg)
             print('✓ venv refresh: ' + msg + ' (restarting the editor onto it)', flush=True)
             schedule_editor_self_restart()
@@ -14548,6 +14666,10 @@ def rollback_webeditor():
         else:
             shutil.copy2(backup_path, webeditor_file)
             os.chmod(webeditor_file, 0o644)
+
+        # The older file may pin other package versions than the venv holds. Tell it not to try a rebuild
+        # that cannot pass (ops #1601). Never stops the rollback.
+        venv_refresh_for_rollback(backup_path, restored_version)
 
         # Restart onto the restored file (after the response goes out)
         restarted = schedule_editor_self_restart()
@@ -18216,13 +18338,8 @@ def get_dashboard_metrics():
                         path_name = path.get('name', '')
                         if path_name.startswith('live/'):
                             stream_name = path_name[5:]  # Remove 'live/' prefix
-                            readers_data = path.get('readers', [])
-                            if isinstance(readers_data, list):
-                                # Subtract 1 for internal FFmpeg reader
-                                live_readers = max(0, len(readers_data) - 1)
-                                live_paths[stream_name] = live_readers
-                            else:
-                                live_paths[stream_name] = max(0, (readers_data or 0) - 1)
+                            # Subtract 1 for internal FFmpeg reader (readerCount on 1.22.0+, ops #1648)
+                            live_paths[stream_name] = max(0, path_reader_count(path) - 1)
                     
                     # Process main paths and add live/ viewers
                     all_names = {p.get('name', '') for p in paths_data['items']}
@@ -18233,13 +18350,8 @@ def get_dashboard_metrics():
                             # Count streams that are ready (have active source)
                             if path.get('ready', False):
                                 active_streams += 1
-                                readers_data = path.get('readers', [])
-                                # readers can be a list (count length) or int (use directly)
-                                if isinstance(readers_data, list):
-                                    readers = len(readers_data)
-                                else:
-                                    readers = readers_data or 0
-                                
+                                readers = path_reader_count(path)
+
                                 # Add live/ viewers (minus FFmpeg)
                                 if path_name in live_paths:
                                     readers += live_paths[path_name]
