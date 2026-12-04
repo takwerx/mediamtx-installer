@@ -4818,7 +4818,7 @@ HTML_TEMPLATE = '''
                     const onclick = button.getAttribute('onclick');
                     if (!onclick) return;
                     console.log("Checking button:", onclick);
-                    const match = onclick.match(/showTab\('(.+?)'(?:,\s*event)?\)/);
+                    const match = onclick.match(/showTab\\('(.+?)'(?:,\\s*event)?\\)/);
                     if (!match) return;
                     const tabName = match[1];
                     console.log("Found matching tab:", tabName);
@@ -5682,7 +5682,7 @@ HTML_TEMPLATE = '''
             }
             
             // Validate MediaMTX allowed characters (no spaces, commas, apostrophes, slashes)
-            const allowedChars = /^[A-Za-z0-9!$()*.+;<=>\[\]^_\-{}@#&]+$/;
+            const allowedChars = /^[A-Za-z0-9!$()*.+;<=>\\[\\]^_\\-{}@#&]+$/;
             
             if (!allowedChars.test(username)) {
                 alert('Username contains invalid characters!\\n\\nAllowed: A-Z, 0-9, !$()*.@#& etc.\\nNOT allowed: spaces, commas, apostrophes, slashes');
@@ -5925,7 +5925,7 @@ HTML_TEMPLATE = '''
                 }
                 // Normalize the host field: strip a pasted scheme, any path/query, and a
                 // trailing :port, so "host:8890" + the Port field doesn't yield "host:8890:8890".
-                host = host.replace(/^srt:\/\//i, '').replace(/[\/?].*$/, '').replace(/:\d+$/, '');
+                host = host.replace(/^srt:\\/\\//i, '').replace(/[\\/?].*$/, '').replace(/:\\d+$/, '');
                 sourceUrl = 'srt://' + host + ':' + port;
                 let params = [];
                 if (streamId) {
@@ -6162,17 +6162,17 @@ HTML_TEMPLATE = '''
                         
                         // Clean URL display: mask passphrase and strip SRT tuning params
                         let displayUrl = source.source_url || '';
-                        if (displayUrl.indexOf('srt://srt://') === 0) displayUrl = displayUrl.replace(/^srt:\/\/+/, 'srt://');
+                        if (displayUrl.indexOf('srt://srt://') === 0) displayUrl = displayUrl.replace(/^srt:\\/\\/+/, 'srt://');
                         displayUrl = displayUrl.replace(/passphrase=[^&]+/, 'passphrase=****');
                         displayUrl = displayUrl.replace(/&?(transtype|latency|peerlatency|rcvlatency|payloadsize|lossmaxttl|tlpktdrop|nakreport)=[^&]*/g, '');
-                        displayUrl = displayUrl.replace(/\?&/, '?').replace(/&&+/g, '&').replace(/[?&]$/, '');
+                        displayUrl = displayUrl.replace(/\\?&/, '?').replace(/&&+/g, '&').replace(/[?&]$/, '');
                         const watchLink = window.location.origin + '/watch/' + source.name;
                         const linkBtnLabel = shareMode === 'public' ? '📋 Copy link' : '🔗 Generate Share Link';
                         html += '<td style="padding: 12px; font-family: monospace; font-size: 13px; word-break: break-all;">' + escapeHtml(displayUrl) + ' <button class="external-copy-link-btn" data-stream-name="' + escapeHtml(source.name).replace(/"/g, '&quot;') + '" data-share-mode="' + shareMode + '" style="background: #2196F3; color: white; border: none; border-radius: 4px; padding: 4px 10px; cursor: pointer; font-size: 12px; margin-left: 8px; white-space: nowrap;">' + linkBtnLabel + '</button></td>';
                         
                         // Transport profile for SRT sources
                         if (source.source_url && source.source_url.startsWith('srt://')) {
-                            const latM = source.source_url.match(/latency=(\d+)/);
+                            const latM = source.source_url.match(/latency=(\\d+)/);
                             const lat = latM ? parseInt(latM[1]) : 120;
                             let profileLabel, profileColor;
                             if (lat >= 1500) { profileLabel = 'Satellite'; profileColor = '#e91e63'; }
@@ -6429,7 +6429,7 @@ HTML_TEMPLATE = '''
                     let url = source.source_url || '';
                     // Normalize double srt:// so parse and display are correct
                     if (url.startsWith('srt://')) {
-                        url = url.replace(/^srt:\/\/+/, 'srt://');
+                        url = url.replace(/^srt:\\/\\/+/, 'srt://');
                     }
                     
                     // Detect protocol and fill fields
@@ -6437,7 +6437,7 @@ HTML_TEMPLATE = '''
                         document.getElementById('source-protocol').value = 'srt';
                         updateSourceFormFields();
                         // Parse srt://host:port?params
-                        const srtMatch = url.match(/srt:\/\/([^:]+):(\d+)/);
+                        const srtMatch = url.match(/srt:\\/\\/([^:]+):(\\d+)/);
                         if (srtMatch) {
                             document.getElementById('source-srt-host').value = srtMatch[1];
                             document.getElementById('source-srt-port').value = srtMatch[2];
@@ -7139,7 +7139,7 @@ HTML_TEMPLATE = '''
                             body { margin: 0; padding: 0; background: #000; overflow: hidden; }
                             #player { width: 100vw; height: 100vh; }
                         </style>
-                        <script src="/static/hls.min.js"><\/script>
+                        <script src="/static/hls.min.js"><\\/script>
                     </head>
                     <body>
                         <video id="player" controls autoplay muted></video>
@@ -7267,7 +7267,7 @@ HTML_TEMPLATE = '''
                                     startWebRTC(startHls);
                                 }
                             })();
-                        <\/script>
+                        <\\/script>
                     </body>
                     </html>
                 `);
@@ -7834,7 +7834,7 @@ HTML_TEMPLATE = '''
                 minute: '2-digit',
                 second: '2-digit',
                 hour12: false
-            }).replace(/(\d+)\/(\d+)\/(\d+),/, '$3-$1-$2'); // Format as YYYY-MM-DD HH:MM:SS
+            }).replace(/(\\d+)\\/(\\d+)\\/(\\d+),/, '$3-$1-$2'); // Format as YYYY-MM-DD HH:MM:SS
         }
         
         function saveTimezone() {
