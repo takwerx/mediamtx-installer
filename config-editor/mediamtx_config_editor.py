@@ -11455,11 +11455,34 @@ def api_revoke_mediamtx_user():
     else:
         return jsonify({'success': False, 'error': 'Failed to save config'}), 500
 
+# The page shows each listener as a bare port. A line with no value (`rtspAddress:`) is None in YAML, and the
+# page template does `':' in config.rtspAddress`, which raised TypeError and turned the whole console into
+# HTTP 500 (ops #1862). Fill each one in, for the page only, with the MediaMTX default. The file is not touched.
+PAGE_LISTENER_DEFAULTS = {
+    'rtspAddress': ':8554',
+    'rtspsAddress': ':8322',
+    'hlsAddress': ':8888',
+    'srtAddress': ':8890',
+    'webrtcAddress': ':8889',
+}
+
+
+def fill_page_listener_defaults(config):
+    """Give every listener line the page reads a text value (the default when empty, missing or not text)."""
+    for key, default in PAGE_LISTENER_DEFAULTS.items():
+        value = config.get(key)
+        if value is None or not str(value).strip():
+            config[key] = default
+        elif not isinstance(value, str):
+            config[key] = str(value)
+    return config
+
+
 @app.route('/')
 @login_required
 def index():
     import time
-    
+
     # Retry loading config - can fail briefly after MediaMTX restart
     config = None
     for attempt in range(5):
@@ -11473,7 +11496,8 @@ def index():
     
     if config is None:
         return "Error loading configuration file", 500
-    
+    fill_page_listener_defaults(config)
+
     # Get YAML content for advanced editor
     with open(CONFIG_FILE, 'r') as f:
         yaml_content = f.read()
