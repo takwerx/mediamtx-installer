@@ -1124,6 +1124,19 @@ def admin_required(f):
         return f(*args, **kwargs)
     return decorated_function
 
+def admin_api_required(f):
+    """Admin-only API route that the page calls with fetch(). Signed out goes to the
+    login page, like login_required. A signed-in viewer gets a JSON 403, not the
+    redirect to the home page that admin_required gives (ops #1861)."""
+    @wraps(f)
+    def decorated_function(*args, **kwargs):
+        if not session.get('logged_in'):
+            return redirect(url_for('login'))
+        if session.get('role') != 'admin':
+            return jsonify({'success': False, 'error': 'Admin privileges required'}), 403
+        return f(*args, **kwargs)
+    return decorated_function
+
 USERS_FILE = '/opt/mediamtx-webeditor/users.json'
 
 # Console passwords are stored as werkzeug hashes ("scrypt:..$salt$hash" or
@@ -13021,7 +13034,7 @@ def get_public_access_status():
         print(f"ERROR in get_public_access_status: {e}", flush=True)
         return jsonify({'enabled': False})
 @app.route('/api/public-access/toggle', methods=['POST'])
-@login_required
+@admin_api_required
 def toggle_public_access():
     """Toggle PUBLIC access on/off - uses direct file manipulation (no save_config)"""
     try:
@@ -13099,7 +13112,7 @@ def get_teststream_viewer_status():
         return jsonify({'error': str(e)}), 500
 
 @app.route('/api/teststream-viewer/toggle', methods=['POST'])
-@login_required
+@admin_api_required
 def toggle_teststream_viewer():
     """Toggle teststream viewer on/off"""
     try:
@@ -13204,7 +13217,7 @@ def get_srt_passphrase_status():
         return jsonify({'error': str(e)}), 500
 
 @app.route('/api/srt-passphrase/toggle', methods=['POST'])
-@login_required
+@admin_api_required
 def toggle_srt_passphrase():
     """Toggle SRT passphrase on/off for testing"""
     import time
@@ -13300,7 +13313,7 @@ def get_protocols_status():
         return jsonify({'error': str(e)}), 500
 
 @app.route('/api/protocols/toggle', methods=['POST'])
-@login_required
+@admin_api_required
 def toggle_protocol():
     """Toggle protocol on/off"""
     try:
@@ -13500,7 +13513,7 @@ def _set_path_defaults_keys(text, updates):
 
 
 @app.route('/api/recordings/settings', methods=['POST'])
-@login_required
+@admin_api_required
 def save_recording_settings():
     """Save recording settings to MediaMTX config by editing the file's lines directly
     (never a ruamel round-trip, which would reflow the config and drop its comments)."""
@@ -13740,7 +13753,7 @@ def convert_mp4(filename):
         return jsonify({'error': str(e)}), 500
 
 @app.route('/api/recordings/delete/<filename>', methods=['POST'])
-@login_required
+@admin_api_required
 def delete_recording(filename):
     """Delete a recording"""
     try:
