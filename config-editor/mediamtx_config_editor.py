@@ -3118,13 +3118,13 @@ HTML_TEMPLATE = '''
                     <div class="form-group">
                         <label>SRT Publish Passphrase (for streaming TO server)</label>
                         <input type="text" name="srtPublishPassphrase" value="{% if 'pathDefaults' in config and config.pathDefaults.get('srtPublishPassphrase') is not none %}{{ config.pathDefaults.get('srtPublishPassphrase') }}{% endif %}" placeholder="Leave empty for no passphrase">
-                        <p class="help-text">Required when publishing/pushing streams via SRT (e.g., from OBS). Must be 10-79 characters or left blank.</p>
+                        <p class="help-text">Required when publishing/pushing streams via SRT (e.g., from OBS). Must be 10-79 characters or left blank. Now: <strong>{% if 'pathDefaults' in config and config.pathDefaults.get('srtPublishPassphrase') %}saved ({{ config.pathDefaults.get('srtPublishPassphrase')|string|length }} characters){% else %}not set{% endif %}</strong>.</p>
                     </div>
                     
                     <div class="form-group">
                         <label>SRT Read Passphrase (for viewing FROM server)</label>
                         <input type="text" name="srtReadPassphrase" value="{% if 'pathDefaults' in config and config.pathDefaults.get('srtReadPassphrase') is not none %}{{ config.pathDefaults.get('srtReadPassphrase') }}{% endif %}" placeholder="Leave empty for no passphrase">
-                        <p class="help-text">Required when viewing/pulling streams via SRT (e.g., from VLC). Must be 10-79 characters or left blank.</p>
+                        <p class="help-text">Required when viewing/pulling streams via SRT (e.g., from VLC). Must be 10-79 characters or left blank. Now: <strong>{% if 'pathDefaults' in config and config.pathDefaults.get('srtReadPassphrase') %}saved ({{ config.pathDefaults.get('srtReadPassphrase')|string|length }} characters){% else %}not set{% endif %}</strong>.</p>
                     </div>
                     
                     <div class="alert alert-info">
@@ -3139,7 +3139,7 @@ HTML_TEMPLATE = '''
                     <div class="form-row">
                         <div class="form-group">
                             <label>WebRTC Port</label>
-                            <input type="number" name="webrtcAddress" value="{{ config.get('webrtcAddress', ':8889').split(':')[1] if ':' in config.get('webrtcAddress', ':8889') else '8889' }}" placeholder="8889">
+                            <input type="number" name="webrtcAddress" value="{{ (config.get('webrtcAddress') or ':8889').split(':')[1] if ':' in (config.get('webrtcAddress') or ':8889') else '8889' }}" placeholder="8889">
                             <p class="help-text">HTTP port for signalling (WHEP). Media flows over UDP 8189.</p>
                         </div>
 
@@ -9586,6 +9586,46 @@ def set_config_line(prefix, new_lines, insert_after=None, insert_before=None, re
         f.writelines(out)
     return True
 
+def _yaml_scalar(value):
+    """`value` as it must be written after `key: ` so YAML reads back the same text.
+
+    A passphrase like `abc #def`, `*x` or `a: b` is not a plain scalar: written as it
+    is, YAML drops the part after ` #` or fails to load. Those get single quotes.
+    """
+    try:
+        back = yaml.load('k: ' + value)
+        if isinstance(back, dict) and type(back.get('k')) is str and back['k'] == value:
+            return value
+    except Exception:
+        pass
+    return "'" + value.replace("'", "''") + "'"
+
+def set_path_default(key, value):
+    """Set `key` under pathDefaults in mediamtx.yml (a text edit, comments stay).
+
+    A value replaces an existing `  key:` line, else it is inserted after the first of
+    `overridePublisher`, `maxReaders` or the `pathDefaults:` line itself. The old code
+    knew only the first two, so a config whose pathDefaults held neither (every infra-TAK
+    template) took no passphrase and said nothing (ops #1818). An empty value only blanks
+    an existing line. Returns True when the file changed.
+    """
+    prefix = f'  {key}:'
+    if not value:
+        return set_config_line(prefix, prefix)
+    line = f'{prefix} {_yaml_scalar(value)}'
+    with open(CONFIG_FILE, 'r') as f:
+        text = f.read()
+    for anchor in ('  overridePublisher:', '  maxReaders:', 'pathDefaults:'):
+        if any(l.startswith(anchor) for l in text.splitlines()):
+            return set_config_line(prefix, line, insert_after=anchor)
+    return set_config_line(prefix, line)
+
+def read_path_default(key):
+    """What mediamtx.yml holds for `key` under pathDefaults, as text ('' when unset)."""
+    pd = (load_config() or {}).get('pathDefaults') or {}
+    val = pd.get(key)
+    return '' if val is None else str(val)
+
 def set_listen_address(field, port):
     """Change a listener's port while preserving whatever host it is bound to.
 
@@ -11654,9 +11694,10 @@ def save_protocols():
         # Validate RTSP encryption
         if rtsp_encryption in ['optional', 'strict']:
             # Check if certificates exist
-            config = load_config()
-            cert_key = config.get('rtspServerKey', '').strip()
-            cert_file = config.get('rtspServerCert', '').strip()
+            # `rtspServerKey:` with no value loads as None, not '' (ops #1818), so use `or ''`.
+            config = load_config() or {}
+            cert_key = str(config.get('rtspServerKey') or '').strip()
+            cert_file = str(config.get('rtspServerCert') or '').strip()
             
             if not cert_key or not cert_file:
                 return redirect(f'/?message=Cannot enable RTSP encryption: Certificate paths not configured!&message_type=danger&tab={tab}')
@@ -11729,16 +11770,17 @@ def save_protocols():
                 set_config_line('webrtcAdditionalHosts:', f'webrtcAdditionalHosts: {host_list}')
         
         # Handle SRT passphrases - update the line, insert it if it doesn't exist.
-        # An empty passphrase clears the value but keeps the line.
-        if srt_publish:
-            set_config_line('  srtPublishPassphrase:', f'  srtPublishPassphrase: {srt_publish}', insert_after='  overridePublisher:')
-        else:
-            set_config_line('  srtPublishPassphrase:', '  srtPublishPassphrase:')
-        
-        if srt_read:
-            set_config_line('  srtReadPassphrase:', f'  srtReadPassphrase: {srt_read}', insert_after='  maxReaders:')
-        else:
-            set_config_line('  srtReadPassphrase:', '  srtReadPassphrase:')
+        # An empty passphrase clears the value but keeps the line. Then read the file
+        # back: a passphrase that is not in mediamtx.yml is an error, never "saved"
+        # (ops #1818: boxes whose pathDefaults has no other key lost it without a word).
+        set_path_default('srtPublishPassphrase', srt_publish)
+        set_path_default('srtReadPassphrase', srt_read)
+        not_saved = [label for label, key, typed in (('SRT Publish Passphrase', 'srtPublishPassphrase', srt_publish),
+                                                     ('SRT Read Passphrase', 'srtReadPassphrase', srt_read))
+                     if typed and read_path_default(key) != typed]
+        if not_saved:
+            subprocess.run(['cp', backup_file, CONFIG_FILE], check=True)
+            return redirect(f'/?message={quote(" and ".join(not_saved) + " could not be written to mediamtx.yml, so nothing was changed. Check that mediamtx.yml has a pathDefaults section.")}&message_type=danger&tab={tab}')
         
         # Firewall: open what the saved settings listen on. RTMP is handled as a
         # pair so RTMPS is opened with "optional"/"strict" and closed with "no".
