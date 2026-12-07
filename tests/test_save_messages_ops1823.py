@@ -668,5 +668,39 @@ class PageUsesTheOnePattern(ConsoleCase):
         self.assertIn('(read back from mediamtx.yml at', self.html)
 
 
+# --- 5. it must still compile on the Python of the oldest supported box -------------------------
+
+class OldPythonGrammar(unittest.TestCase):
+    """Ubuntu 22.04 runs Python 3.10 and Rocky 9 runs 3.9. Before Python 3.12 an f-string could not reuse its
+    own quote character or hold a backslash inside {...}. CI and the Studio run 3.12 and newer, which accept
+    both, so a plain compile in CI does not see it: the first line written that way stopped the console from
+    starting on a box (ops #1823, caught on Ubuntu 22.04). This reads every f-string of the file and refuses
+    the ones an older Python cannot read."""
+
+    @unittest.skipUnless(sys.version_info >= (3, 12), 'needs the 3.12 parser to find the f-strings exactly')
+    def test_no_f_string_needs_python_3_12(self):
+        import ast
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'config-editor', 'mediamtx_config_editor.py')
+        with open(path, encoding='utf-8') as f:
+            src = f.read()
+        offenders = []
+        for node in ast.walk(ast.parse(src)):
+            if not isinstance(node, ast.JoinedStr):
+                continue
+            text = ast.get_source_segment(src, node)
+            if not text:
+                continue
+            i = 0
+            while text[i] in 'fFrRbBuU':
+                i += 1
+            quote = text[i:i + 3] if text[i:i + 3] in ("'''", '"""') else text[i]
+            for part in node.values:
+                if isinstance(part, ast.FormattedValue):
+                    expr = ast.get_source_segment(src, part.value) or ''
+                    if quote in expr or '\\' in expr or ('\n' in expr and len(quote) == 1):
+                        offenders.append('line %d: %s' % (node.lineno, expr[:80]))
+        self.assertEqual(offenders, [], 'these f-strings do not compile before Python 3.12: ' + '; '.join(offenders))
+
+
 if __name__ == '__main__':
     unittest.main()

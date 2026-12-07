@@ -11599,7 +11599,8 @@ def save_basic():
         
         return redirect(f'/?message={quote("Basic settings saved to mediamtx.yml. They apply after MediaMTX restarts: press Restart in Service Control.")}&message_type=success&tab={tab}')
     except ValueError as e:
-        return redirect(f'/?message={quote("Basic settings were not saved. " + str(e).rstrip('.') + ". Fix that value and press Save again.")}&message_type=danger&tab={tab}')
+        text = 'Basic settings were not saved. ' + str(e).rstrip('.') + '. Fix that value and press Save again.'
+        return redirect(f'/?message={quote(text)}&message_type=danger&tab={tab}')
     except Exception as e:
         print(f"ERROR saving basic settings: {e}", flush=True)
         return redirect(f'/?message={quote(flash_failure("Basic settings were not saved", e))}&message_type=danger&tab={tab}')
