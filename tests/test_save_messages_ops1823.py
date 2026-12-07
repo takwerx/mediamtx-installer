@@ -164,9 +164,41 @@ class ApiAnswersAreAlwaysJson(ConsoleCase):
         self.assertNotIn('secret internal detail', body['error'])
         self.assertIn('Live Logs', body['error'])
 
-    def test_normal_404_and_405_keep_flasks_own_answer(self):
-        self.assertEqual(self.client.get('/api/no-such-route').status_code, 404)
-        self.assertEqual(self.client.get('/api/recordings/delete/x.mp4').status_code, 405)
+    def test_http_errors_on_api_routes_keep_their_status_but_answer_json(self):
+        for url, code in (('/api/no-such-route', 404), ('/api/recordings/delete/x.mp4', 405)):
+            r = self.client.get(url)
+            self.assertEqual(r.status_code, code)
+            self.assertTrue(r.is_json, url)
+            self.assertFalse(r.get_json()['success'])
+            self.assertIn('HTTP %d' % code, r.get_json()['error'])
+        # a page that does not exist is still Flask's own page
+        r = self.client.get('/no-such-page')
+        self.assertEqual(r.status_code, 404)
+        self.assertFalse(r.is_json)
+
+    def test_a_too_large_upload_or_a_refused_request_says_so_in_words(self):
+        from werkzeug.exceptions import RequestEntityTooLarge, UnsupportedMediaType
+        with self.mod.app.test_request_context('/api/theme/logo', method='POST'):
+            resp, code = self.mod._api_internal_error(RequestEntityTooLarge())
+            self.assertEqual(code, 413)
+            self.assertIn('too large', resp.get_json()['error'])
+            resp, code = self.mod._api_internal_error(UnsupportedMediaType())
+            self.assertEqual(code, 415)
+            self.assertIn('HTTP 415', resp.get_json()['error'])
+        with self.mod.app.test_request_context('/some/page', method='POST'):
+            err = RequestEntityTooLarge()
+            self.assertIs(self.mod._api_internal_error(err), err, 'a page keeps its own error page')
+
+    def test_a_signed_out_page_navigation_still_goes_to_the_login_page(self):
+        anon = self.mod.app.test_client()
+        for url in ('/api/recordings/download/x.mp4', '/api/recordings/play/x.mp4'):
+            r = anon.get(url, headers={'Accept': 'text/html,application/xhtml+xml'})
+            self.assertEqual(r.status_code, 302, url)
+            self.assertIn('/login', r.headers['Location'])
+            # the page's own fetch() asks for anything and gets the JSON words
+            r = anon.get(url, headers={'Accept': '*/*'})
+            self.assertEqual(r.status_code, 401, url)
+            self.assertTrue(r.is_json)
 
     def test_an_empty_or_unreadable_config_gives_a_plain_sentence(self):
         self.mod.load_config = lambda *a, **k: None
@@ -375,6 +407,11 @@ class EmailSettings(ConsoleCase):
         self.assertEqual(self.client.get('/api/webeditor/email/config').get_json()['config']['method'], 'gmail',
                          'a malformed request must not switch email off')
 
+    def test_a_blank_port_is_saved_as_587_not_as_nothing(self):
+        for port in ('', None, '  '):
+            self.save(method='smtp', smtp_host='mail.example.test', smtp_port=port)
+            self.assertEqual(self.client.get('/api/webeditor/email/config').get_json()['config']['smtp_port'], '587', repr(port))
+
     def test_gmail_and_disabled_need_no_smtp_fields(self):
         self.assertTrue(self.save(method='gmail', gmail_address='a@gmail.test', gmail_app_password='x').get_json()['success'])
         self.assertTrue(self.save(method='disabled').get_json()['success'])
@@ -462,11 +499,11 @@ class FormSavesTellTheTruth(ConsoleCase):
         self.assertEqual(seen, ['start', 'stop', 'restart'])
 
     def test_failed_restore_stays_on_the_service_tab(self):
-        self.fail_restart()
         os.makedirs(self.mod.BACKUP_DIR, exist_ok=True)
         with open(os.path.join(self.mod.BACKUP_DIR, 'b1'), 'w') as f:
             f.write(CONFIG)
-        r = self.client.post('/restore/b1', data={'current_tab': 'service'})
+        with mock.patch.object(self.mod.subprocess, 'run', side_effect=OSError('cp: disk full')):
+            r = self.client.post('/restore/b1', data={'current_tab': 'service'})
         self.assertIn('tab=service', r.headers['Location'])
         msg, kind = flash(r)
         self.assertEqual(kind, 'danger')
@@ -477,6 +514,70 @@ class FormSavesTellTheTruth(ConsoleCase):
         self.assertIn('}, 6000);', page)
         page = self.client.get('/?message=Bad&message_type=danger').get_data(as_text=True)
         self.assertIn('}, 15000);', page)
+
+
+class SavedButMediaMTXDidNotRestart(ConsoleCase):
+    """The file is written, then the restart fails. Every save says so ("saved, but ..."), never "not saved"."""
+
+    def setUp(self):
+        super().setUp()
+        self.fail_restart()
+
+    def assert_saved_with_warning(self, r):
+        body = r.get_json()
+        self.assertEqual(r.status_code, 200, body)
+        self.assertTrue(body['success'], body)
+        self.assertIn('did not restart', body['warning'])
+        self.assertTrue(body['warning'].startswith('Saved to mediamtx.yml, but MediaMTX did not restart'), body['warning'])
+        return body
+
+    def test_protocol_switch(self):
+        r = self.client.post('/api/protocols/toggle', json={'protocol': 'hls', 'enabled': False})
+        self.assert_saved_with_warning(r)
+        self.assertIn('hls: no', self.config())
+
+    def test_public_access_switch(self):
+        r = self.client.post('/api/public-access/toggle')
+        self.assert_saved_with_warning(r)
+        self.assertIn('PUBLIC', json.dumps(self.mod.load_group_metadata()))
+
+    def test_teststream_viewer_switch(self):
+        r = self.client.post('/api/teststream-viewer/toggle')
+        self.assert_saved_with_warning(r)
+        self.assertIn('teststream', self.config())
+
+    def test_external_source_add_toggle_delete(self):
+        r = self.client.post('/api/external-sources/add', json={'name': 'cam1', 'sourceUrl': 'rtsp://10.0.0.9/x', 'onDemand': True})
+        self.assert_saved_with_warning(r)
+        self.assertIn('cam1', self.config())
+        r = self.client.post('/api/external-sources/toggle', json={'name': 'cam1'})
+        self.assert_saved_with_warning(r)
+        r = self.client.post('/api/external-sources/delete', json={'name': 'cam1'})
+        self.assert_saved_with_warning(r)
+        self.assertNotIn('cam1', self.config())
+
+    def test_a_firewall_problem_and_a_restart_problem_are_both_said(self):
+        self.mod.set_udp_firewall = lambda *a, **k: 'ufw is not installed'
+        self.mod.firewall_warning = lambda *a, **k: 'Could not open UDP port 5000 in the firewall.'
+        r = self.client.post('/api/external-sources/add', json={'name': 'udp1', 'sourceUrl': 'udp://0.0.0.0:5000', 'onDemand': False})
+        body = r.get_json()
+        self.assertTrue(body['success'], body)
+        self.assertIn('did not restart', body['warning'])
+
+    def test_hls_form_says_saved_but_did_not_restart_in_a_warning_banner(self):
+        msg, kind = flash(self.client.post('/save_hls', data={}))
+        self.assertEqual(kind, 'warning')
+        self.assertTrue(msg.startswith('HLS settings saved to mediamtx.yml, but MediaMTX did not restart'), msg)
+        self.assertIn('Service Control', msg)
+
+    def test_restore_form_says_the_backup_is_back_but_mediamtx_did_not_restart(self):
+        os.makedirs(self.mod.BACKUP_DIR, exist_ok=True)
+        with open(os.path.join(self.mod.BACKUP_DIR, 'b1'), 'w') as f:
+            f.write(CONFIG)
+        msg, kind = flash(self.client.post('/restore/b1', data={'current_tab': 'service'}))
+        self.assertEqual(kind, 'warning')
+        self.assertTrue(msg.startswith('Backup restored to mediamtx.yml, but MediaMTX did not restart'), msg)
+        self.assertEqual(self.config(), CONFIG)
 
 
 # --- 3. the message box, run in node on the page's own code -----------------------------------

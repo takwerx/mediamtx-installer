@@ -1116,6 +1116,11 @@ def _json_str(data, key):
 
 SIGNED_OUT_MESSAGE = 'Your sign-in ended, so nothing was saved. Reload this page, sign in again, then repeat the change.'
 
+def _wants_a_page():
+    """A browser navigating to a URL (a Download link, a Play popup) asks for text/html; fetch() from the page does not."""
+    return request.method == 'GET' and 'text/html' in request.headers.get('Accept', '')
+
+
 def _api_signed_out():
     """Answer for a /api/ call with no sign-in: JSON the page can show, never the login page
     (a fetch that follows the redirect gets HTML and its .json() call throws, so the user
@@ -1126,7 +1131,7 @@ def login_required(f):
     @wraps(f)
     def decorated_function(*args, **kwargs):
         if not session.get('logged_in'):
-            if request.path.startswith('/api/'):
+            if request.path.startswith('/api/') and not _wants_a_page():
                 return _api_signed_out()
             return redirect(url_for('login'))
         return f(*args, **kwargs)
@@ -1137,11 +1142,11 @@ def admin_required(f):
     @wraps(f)
     def decorated_function(*args, **kwargs):
         if not session.get('logged_in'):
-            if request.path.startswith('/api/'):
+            if request.path.startswith('/api/') and not _wants_a_page():
                 return _api_signed_out()
             return redirect(url_for('login'))
         if session.get('role') != 'admin':
-            if request.path.startswith('/api/'):
+            if request.path.startswith('/api/') and not _wants_a_page():
                 return jsonify({'success': False, 'ok': False,
                                 'error': 'Only an admin can change this. Sign in with an admin account and try again.'}), 403
             return redirect('/?message=Access denied: Admin privileges required&message_type=danger')
@@ -1327,9 +1332,18 @@ def _api_internal_error(err):
     never Flask's HTML error page (which the page's .json() call cannot read, so the
     user saw nothing). Page routes and normal HTTP errors (404, 405 ...) keep Flask's own answer."""
     from werkzeug.exceptions import HTTPException
-    if isinstance(err, HTTPException) or not request.path.startswith('/api/'):
-        if isinstance(err, HTTPException):
-            return err
+    if isinstance(err, HTTPException):
+        code = err.code or 500
+        if request.path.startswith('/api/') and code >= 400:
+            if code == 413:
+                text = 'That file is too large, so nothing was saved. Pick a smaller file and try again.'
+            elif code in (404, 405):
+                text = 'The console has no such page or action (HTTP %d). Reload the page and try again.' % code
+            else:
+                text = 'The console refused this request (HTTP %d), so nothing was saved. Reload the page and try again.' % code
+            return jsonify({'success': False, 'ok': False, 'error': text}), code
+        return err
+    if not request.path.startswith('/api/'):
         raise err
     try:
         app.logger.exception('Unhandled error in %s %s', request.method, request.path)
@@ -6700,8 +6714,11 @@ HTML_TEMPLATE = '''
                 if (res.ok) {
                     loadStreamKeys();
                     if (typeof reloadYAMLContent === 'function') reloadYAMLContent();
-                    mtxToast('success', doneMessage + (res.data && res.data.restarted ? ' MediaMTX had to restart to apply it, so live streams reconnected.' : ''));
-                    if (res.warning) { mtxToast('warning', res.warning); }
+                    if (res.warning) {
+                        mtxToast('warning', res.warning);
+                    } else {
+                        mtxToast('success', doneMessage + (res.data && res.data.restarted ? ' MediaMTX had to restart to apply it, so live streams reconnected.' : ''));
+                    }
                 } else {
                     mtxToast('error', 'The stream key was not changed. ' + res.error);
                 }
@@ -8952,8 +8969,11 @@ HTML_TEMPLATE = '''
             mtxSend('/api/public-access/toggle').then(res => {
                 mtxToastRemove(busy);
                 if (res.ok) {
-                    mtxToast('success', ((res.data && res.data.message) || 'Public access changed.') + ' MediaMTX has been restarted.');
-                    if (res.warning) { mtxToast('warning', res.warning); }
+                    if (res.warning) {
+                        mtxToast('warning', res.warning);
+                    } else {
+                        mtxToast('success', ((res.data && res.data.message) || 'Public access changed.') + ' MediaMTX has been restarted.');
+                    }
                     if (typeof loadMediaMTXUsers === 'function') {
                         setTimeout(function() {
                             loadMediaMTXUsers();
@@ -8989,8 +9009,11 @@ HTML_TEMPLATE = '''
             mtxSend('/api/teststream-viewer/toggle').then(res => {
                 mtxToastRemove(busy);
                 if (res.ok) {
-                    mtxToast('success', ((res.data && res.data.message) || 'Test stream viewer changed.') + ' MediaMTX has been restarted.');
-                    if (res.warning) { mtxToast('warning', res.warning); }
+                    if (res.warning) {
+                        mtxToast('warning', res.warning);
+                    } else {
+                        mtxToast('success', ((res.data && res.data.message) || 'Test stream viewer changed.') + ' MediaMTX has been restarted.');
+                    }
                 } else {
                     mtxToast('error', 'The test stream viewer was not changed. ' + res.error);
                     loadTestStreamViewerStatus();
@@ -9059,8 +9082,11 @@ HTML_TEMPLATE = '''
             mtxSend('/api/protocols/toggle', {protocol: protocol, enabled: isEnabled}).then(res => {
                 mtxToastRemove(busy);
                 if (res.ok) {
-                    mtxToast('success', ((res.data && res.data.message) || (protocol.toUpperCase() + ' changed.')) + '\\n\\nMediaMTX has been restarted.');
-                    if (res.warning) { mtxToast('warning', res.warning); }
+                    if (res.warning) {
+                        mtxToast('warning', res.warning);
+                    } else {
+                        mtxToast('success', ((res.data && res.data.message) || (protocol.toUpperCase() + ' changed.')) + '\\n\\nMediaMTX has been restarted.');
+                    }
                 } else {
                     mtxToast('error', protocol.toUpperCase() + ' was not changed. ' + res.error);
                     loadProtocolStatuses();
@@ -10790,6 +10816,7 @@ def api_email_config():
         port = _json_str(data, 'smtp_port') or '587'
         if not port.isdigit() or not (0 < int(port) < 65536):
             return jsonify({'success': False, 'error': 'Nothing was saved: the SMTP port must be a number such as 587 or 465.'}), 400
+        data['smtp_port'] = port  # a blank port is saved as the default 587, never as ''
     
     config = {
         'method': method,
@@ -11762,7 +11789,9 @@ def save_protocols():
         fw_warning = firewall_warning(fw_apply(fw_changes))
 
         # Restart MediaMTX
-        mtx_restart_checked()
+        restart_warning = mtx_restart_warning()
+        if restart_warning:
+            return redirect(f'/?message={quote("Protocol settings " + restart_warning[0].lower() + restart_warning[1:] + (" " + fw_warning if fw_warning else ""))}&message_type=warning&tab={tab}')
         time.sleep(3)
         if fw_warning:
             return redirect(f'/?message={quote("Protocol settings saved and MediaMTX restarted. " + fw_warning)}&message_type=danger&tab={tab}')
@@ -11829,7 +11858,9 @@ def save_hls():
             # No pathDefaults block yet: add one in front of `paths:`
             set_config_line(None, ['pathDefaults:', demux_line, ''], insert_before='paths:')
 
-        mtx_restart_checked()
+        restart_warning = mtx_restart_warning()
+        if restart_warning:
+            return redirect(f'/?message={quote("HLS settings " + restart_warning[0].lower() + restart_warning[1:])}&message_type=warning&tab={tab}')
         time.sleep(3)
         return redirect(f'/?message=HLS settings saved and MediaMTX restarted!&message_type=success&tab={tab}')
 
@@ -11981,7 +12012,9 @@ def restore_backup(backup_name):
         subprocess.run(['cp', backup_file, CONFIG_FILE], check=True)
         
         # Restart service
-        mtx_restart_checked()
+        restart_warning = mtx_restart_warning()
+        if restart_warning:
+            return redirect(f'/?message={quote("Backup restored to mediamtx.yml, but MediaMTX did not restart" + restart_warning.split("did not restart", 1)[1])}&message_type=warning&tab={tab}')
         
         return redirect(f'/?message=Backup restored and service restarted&message_type=success&tab={tab}')
     except Exception as e:
@@ -13096,8 +13129,8 @@ def toggle_public_access():
                 del group_metadata['any']
                 save_group_metadata(group_metadata)
             
-            mtx_restart_checked()
-            return jsonify({'success': True, 'enabled': False, 'message': 'Public access disabled'})
+            restart_warning = mtx_restart_warning()
+            return jsonify(with_warning({'success': True, 'enabled': False, 'message': 'Public access disabled'}, restart_warning))
             
         else:
             # ENABLE: Add PUBLIC user at the end of authInternalUsers
@@ -13111,8 +13144,8 @@ def toggle_public_access():
             group_metadata['any'] = 'PUBLIC'
             save_group_metadata(group_metadata)
             
-            mtx_restart_checked()
-            return jsonify({'success': True, 'enabled': True, 'message': 'Public access enabled'})
+            restart_warning = mtx_restart_warning()
+            return jsonify(with_warning({'success': True, 'enabled': True, 'message': 'Public access enabled'}, restart_warning))
             
     except Exception as e:
         print(f"ERROR in toggle_public_access: {e}", flush=True)
@@ -13183,9 +13216,9 @@ def toggle_teststream_viewer():
                         any(p.get('path') == 'teststream' for p in u.get('permissions', [])))]
             
             save_config(config)
-            mtx_restart_checked()
+            restart_warning = mtx_restart_warning()
             
-            return jsonify({'success': True, 'enabled': False, 'message': 'Test stream viewer disabled'})
+            return jsonify(with_warning({'success': True, 'enabled': False, 'message': 'Test stream viewer disabled'}, restart_warning))
         else:
             # Add teststream viewer (hidden from UI)
             new_user = {
@@ -13205,9 +13238,9 @@ def toggle_teststream_viewer():
             # Don't add to group_names.json - keep it hidden!
             
             save_config(config)
-            mtx_restart_checked()
+            restart_warning = mtx_restart_warning()
             
-            return jsonify({'success': True, 'enabled': True, 'message': 'Test stream viewer enabled'})
+            return jsonify(with_warning({'success': True, 'enabled': True, 'message': 'Test stream viewer enabled'}, restart_warning))
             
     except Exception as e:
         return jsonify({'success': False, 'error': str(e)}), 500
@@ -13321,9 +13354,9 @@ def toggle_srt_passphrase():
         if not save_config(config):
             return jsonify({'success': False, 'error': CONFIG_SAVE_FAILED}), 500
             
-        mtx_restart_checked()
+        restart_warning = mtx_restart_warning()
         
-        return jsonify({'success': True, 'enabled': enabled, 'message': message})
+        return jsonify(with_warning({'success': True, 'enabled': enabled, 'message': message}, restart_warning))
             
     except Exception as e:
         print(f"ERROR in toggle_srt_passphrase: {e}", flush=True)
@@ -13405,13 +13438,14 @@ def toggle_protocol():
                           for port, proto in protocol_ports.get(protocol, [])]
         fw_warning = firewall_warning(fw_apply(fw_changes))
 
-        mtx_restart_checked()
-        time.sleep(3)
+        restart_warning = mtx_restart_warning()
+        if not restart_warning:
+            time.sleep(3)
         
         message = f'{protocol.upper()} {"enabled" if enabled else "disabled"}'
         if fw_warning:
             message += '\n\n' + fw_warning
-        return jsonify({'success': True, 'enabled': enabled, 'message': message, 'firewall_warning': fw_warning})
+        return jsonify(with_warning({'success': True, 'enabled': enabled, 'message': message, 'firewall_warning': fw_warning}, restart_warning))
             
     except Exception as e:
         return jsonify({'success': False, 'error': str(e)}), 500
@@ -15314,6 +15348,16 @@ def mtx_restart_warning():
     except Exception as e:
         return ('Saved to mediamtx.yml, but MediaMTX did not restart (' + str(e)[:200] +
                 '). Open Service Control and press Restart. If it fails again, restore a backup there.')
+
+
+def with_warning(payload, *warnings):
+    """payload plus a 'warning' key holding every non-empty warning, in one string, when there is one.
+    A warning must read as a whole sentence on its own ('Saved, but ...'): the page shows it instead of the
+    plain 'saved' message."""
+    text = ' '.join(w for w in warnings if w)
+    if text:
+        payload = dict(payload, warning=text)
+    return payload
 
 
 def mtx_selinux_relabel(path):
@@ -17369,10 +17413,12 @@ def api_add_external_source():
         save_external_sources_metadata(sources_metadata)
 
         # Restart MediaMTX
-        mtx_restart_checked()
-        time.sleep(3)
+        restart_warning = mtx_restart_warning()
+        if not restart_warning:
+            time.sleep(3)
 
-        return jsonify({'success': True, 'warning': fw_warning})
+        return jsonify({'success': True, 'warning': ' '.join(w for w in (
+            restart_warning, ('External source saved, but the firewall was not updated. ' + fw_warning) if fw_warning else '') if w)})
     except Exception as e:
         print(f"ERROR adding external source: {e}", flush=True)
         return jsonify({'success': False, 'error': str(e)}), 500
@@ -17455,10 +17501,11 @@ def api_delete_external_source():
             set_udp_firewall(udp_port, allow=False)
         
         # Restart MediaMTX
-        mtx_restart_checked()
-        time.sleep(3)
+        restart_warning = mtx_restart_warning()
+        if not restart_warning:
+            time.sleep(3)
         
-        return jsonify({'success': True})
+        return jsonify(with_warning({'success': True}, restart_warning))
     except Exception as e:
         print(f"ERROR deleting external source: {e}", flush=True)
         return jsonify({'success': False, 'error': str(e)}), 500
@@ -17566,11 +17613,12 @@ def api_toggle_external_source():
             save_external_sources_metadata(sources_metadata)
         
         # Restart MediaMTX
-        mtx_restart_checked()
-        time.sleep(3)
+        restart_warning = mtx_restart_warning()
+        if not restart_warning:
+            time.sleep(3)
         
         new_state = not currently_enabled
-        return jsonify({'success': True, 'enabled': new_state})
+        return jsonify(with_warning({'success': True, 'enabled': new_state}, restart_warning))
     except Exception as e:
         print(f"ERROR toggling external source: {e}", flush=True)
         return jsonify({'success': False, 'error': str(e)}), 500
@@ -17607,6 +17655,7 @@ def api_switch_srt_mode():
         save_external_sources_metadata(sources_metadata)
         
         # Update YAML if source is enabled
+        restart_warning = ''
         if sources_metadata[name].get('enabled', True):
             # Create backup
             backup_file = os.path.join(BACKUP_DIR, f'mediamtx.yml.{datetime.now().strftime("%Y%m%d_%H%M%S")}')
@@ -17622,10 +17671,11 @@ def api_switch_srt_mode():
                 f.write(content)
             
             # Restart MediaMTX
-            mtx_restart_checked()
-            time.sleep(3)
+            restart_warning = mtx_restart_warning()
+            if not restart_warning:
+                time.sleep(3)
         
-        return jsonify({'success': True, 'mode': new_mode})
+        return jsonify(with_warning({'success': True, 'mode': new_mode}, restart_warning))
     except Exception as e:
         print(f"ERROR switching SRT mode: {e}", flush=True)
         return jsonify({'success': False, 'error': str(e)}), 500
@@ -17725,11 +17775,14 @@ def api_edit_external_source():
             set_udp_firewall(old_port, allow=False)
 
         # Restart MediaMTX if enabled
+        restart_warning = ''
         if is_enabled:
-            mtx_restart_checked()
-            time.sleep(3)
+            restart_warning = mtx_restart_warning()
+            if not restart_warning:
+                time.sleep(3)
         
-        return jsonify({'success': True, 'warning': fw_warning})
+        return jsonify({'success': True, 'warning': ' '.join(w for w in (
+            restart_warning, ('External source saved, but the firewall was not updated. ' + fw_warning) if fw_warning else '') if w)})
     except Exception as e:
         print(f"ERROR editing external source: {e}", flush=True)
         return jsonify({'success': False, 'error': str(e)}), 500
