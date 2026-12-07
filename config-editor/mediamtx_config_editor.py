@@ -10779,6 +10779,9 @@ def api_email_config():
         return jsonify({'config': config})
     
     data = request.get_json(silent=True) or {}
+    if 'method' not in data:
+        return jsonify({'success': False, 'error': 'Nothing was saved: the page did not send the email method. '
+                                                   'Reload the page and try again.'}), 400
     method = data.get('method', 'disabled')
 
     if method == 'smtp':
@@ -13557,6 +13560,9 @@ def save_recording_settings():
     (never a ruamel round-trip, which would reflow the config and drop its comments)."""
     try:
         data = request.get_json(silent=True) or {}
+        if 'enabled' not in data:
+            return jsonify({'success': False, 'error': 'Nothing was saved: the page did not send the Auto-Record setting. '
+                                                       'Reload the page and try again.'}), 400
         enabled = data.get('enabled', False)
         retention = data.get('retention', '168h')
         
@@ -17167,7 +17173,7 @@ def api_netbird_status():
 def api_netbird_connect():
     """Install netbird if missing, then join the aggregator's self-hosted mesh."""
     import shutil
-    data = request.get_json() or {}
+    data = request.get_json(silent=True) or {}
     key = (data.get('setupKey') or '').strip()
     mgmt = (data.get('managementUrl') or '').strip()
     if not key:
@@ -17785,7 +17791,7 @@ def api_ku_band_simulator_on_for_source():
     """Set SOURCE_IP from source URL (resolve host to IP), write ku_band_simulator.conf, then run simulator ON.
     JSON: { "sourceUrl": "srt://host:8890?...", "interface": "eth0" } (interface optional; auto-detect if eth0 missing)."""
     try:
-        data = request.get_json() or {}
+        data = request.get_json(silent=True) or {}
         source_url = (data.get('sourceUrl') or '').strip()
         interface = (data.get('interface') or '').strip() or 'eth0'
         if not valid_simulator_interface(interface):
@@ -18029,7 +18035,7 @@ def api_share_mode_set():
     if session.get('role') != 'admin':
         return jsonify({'ok': False, 'error': 'Only an admin can change link sharing. Sign in with an admin account and try again.'}), 403
     try:
-        data = request.get_json() or {}
+        data = request.get_json(silent=True) or {}
         stream = (data.get('stream') or '').strip()
         mode = (data.get('mode') or 'private').strip().lower()
         if not stream:
@@ -18140,7 +18146,7 @@ def api_playback_mode_get():
 def api_playback_mode_set():
     """Set the player preference (admin only)."""
     try:
-        data = request.get_json() or {}
+        data = request.get_json(silent=True) or {}
         mode = (data.get('mode') or '').strip().lower()
         if mode not in ('auto', 'hls', 'webrtc'):
             return jsonify({'error': 'Mode must be auto, hls or webrtc'}), 400
@@ -18181,7 +18187,7 @@ def api_share_links_generate():
     if session.get('role') not in ('admin', 'viewer'):
         return jsonify({'error': 'Unauthorized'}), 403
     try:
-        data = request.get_json() or {}
+        data = request.get_json(silent=True) or {}
         stream = (data.get('stream') or '').strip()
         if not stream:
             return jsonify({'error': 'Stream name required'}), 400
@@ -18229,7 +18235,7 @@ def api_share_links_generate():
 def api_share_links_revoke():
     """Revoke a share link (admin only)."""
     try:
-        data = request.get_json() or {}
+        data = request.get_json(silent=True) or {}
         token = (data.get('token') or '').strip()
         if not token:
             return jsonify({'error': 'Token required'}), 400

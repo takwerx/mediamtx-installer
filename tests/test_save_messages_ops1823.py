@@ -229,9 +229,15 @@ class RecordingSettings(ConsoleCase):
         self.assertIn('left unchanged', r.get_json()['error'])
         self.assertEqual(self.config(), before)
 
-    def test_no_body_is_a_plain_message_not_a_crash(self):
-        r = self.client.post('/api/recordings/settings', data='x', content_type='text/plain')
-        self.assertTrue(r.is_json)
+    def test_no_body_or_a_body_without_the_setting_saves_nothing_and_says_so(self):
+        before = self.config()
+        for kw in ({'data': 'x', 'content_type': 'text/plain'}, {'json': {}}, {'json': {'retention': '24h'}}):
+            with self.subTest(body=list(kw)):
+                r = self.client.post('/api/recordings/settings', **kw)
+                self.assertEqual(r.status_code, 400)
+                self.assertIn('Nothing was saved', r.get_json()['error'])
+                self.assertEqual(self.config(), before, 'a malformed request must not switch recording off')
+        self.assertEqual(self.restarts, [])
 
     def test_an_unreadable_config_tells_the_page_instead_of_showing_off(self):
         self.mod.CONFIG_FILE = os.path.join(self._tmp.name, 'missing', 'mediamtx.yml')
@@ -359,6 +365,15 @@ class EmailSettings(ConsoleCase):
                 r = self.save(method='smtp', smtp_host='mail.example.test', smtp_port=bad)
                 self.assertEqual(r.status_code, 400)
                 self.assertIn('port must be a number', r.get_json()['error'])
+
+    def test_a_body_without_a_method_saves_nothing(self):
+        self.save(method='gmail', gmail_address='a@gmail.test', gmail_app_password='x')
+        for kw in ({'data': 'x', 'content_type': 'text/plain'}, {'json': {}}):
+            r = self.client.post('/api/webeditor/email/config', **kw)
+            self.assertEqual(r.status_code, 400)
+            self.assertIn('Nothing was saved', r.get_json()['error'])
+        self.assertEqual(self.client.get('/api/webeditor/email/config').get_json()['config']['method'], 'gmail',
+                         'a malformed request must not switch email off')
 
     def test_gmail_and_disabled_need_no_smtp_fields(self):
         self.assertTrue(self.save(method='gmail', gmail_address='a@gmail.test', gmail_app_password='x').get_json()['success'])
