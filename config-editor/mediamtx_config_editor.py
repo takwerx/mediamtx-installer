@@ -9516,7 +9516,11 @@ def config_port(value, label):
         raise ValueError(f'Invalid value for {label}')
     return text
 
-def set_config_line(prefix, new_lines, insert_after=None, insert_before=None):
+class ConfigLineMissing(ValueError):
+    """A required line is not in mediamtx.yml and could not be added (ops #1863)."""
+
+
+def set_config_line(prefix, new_lines, insert_after=None, insert_before=None, required=False):
     """Set a line in mediamtx.yml without a shell or sed.
 
     Every line that starts with `prefix` is replaced by the first of `new_lines`
@@ -9524,6 +9528,14 @@ def set_config_line(prefix, new_lines, insert_after=None, insert_before=None):
     replace. When no line matched, `new_lines` are inserted after the first line
     that starts with `insert_after`, or before the first that starts with
     `insert_before`. Returns True when the file was changed.
+
+    `required=True` is for a save that tells the user "saved" (ops #1863). Then the
+    line must end up in the file: when nothing matched and no anchor was found, a
+    top-level key (no leading space) is added before `paths:`, or at the end of the
+    file when there is no `paths:`. Any other line raises ConfigLineMissing (a
+    ValueError), so the save says "not saved" and the file stays as it was. Without
+    `required`, a missing line is still a quiet no-op: clearing a passphrase that
+    is not there, or an optional key, has nothing to say.
 
     This replaces `sed -i "s/^key: .*/key: {value}/"`: GNU sed reads `/`, `&`, `\\`,
     and the `e` and `w` flags inside the value, so a form value could run a command
@@ -9546,12 +9558,10 @@ def set_config_line(prefix, new_lines, insert_after=None, insert_before=None):
             out.append(line)
     if not found:
         anchor = insert_after if insert_after is not None else insert_before
-        if anchor is None:
-            return False
         block = [l + '\n' for l in new_lines]
         out2 = []
         done = False
-        for line in out:
+        for line in (out if anchor is not None else []):
             if not done and insert_before is not None and line.startswith(insert_before):
                 out2.extend(block)
                 done = True
@@ -9559,6 +9569,16 @@ def set_config_line(prefix, new_lines, insert_after=None, insert_before=None):
             if not done and insert_after is not None and line.startswith(insert_after):
                 out2.extend(block)
                 done = True
+        if not done and required:
+            key = (prefix or new_lines[0]).strip().rstrip(':')
+            if (prefix or new_lines[0])[:1] in (' ', '\t'):
+                raise ConfigLineMissing(f'not saved: {key} is not in mediamtx.yml')
+            out2 = list(out)
+            if out2 and not out2[-1].endswith('\n'):
+                out2[-1] += '\n'
+            at = next((i for i, l in enumerate(out2) if l.startswith('paths:')), len(out2))
+            out2[at:at] = block
+            done = True
         if not done:
             return False
         out = out2
@@ -9585,7 +9605,7 @@ def set_listen_address(field, port):
         host = current.rsplit(':', 1)[0] if ':' in current else ''
         if not re.fullmatch(CFG_HOST_CHARS, host):
             host = ''
-        set_config_line(f'{field}:', f'{field}: {host}:{port}')
+        set_config_line(f'{field}:', f'{field}: {host}:{port}', required=True)
         return True
     except Exception as e:
         print(f"ERROR in set_listen_address({field}): {e}", flush=True)
@@ -11576,9 +11596,9 @@ def save_basic():
         write_timeout = config_value(request.form.get('writeTimeout'), CFG_DURATION, 'Write Timeout')
         
         # Edit the lines in Python (avoid ruamel.yaml corruption, and never hand a form value to a shell)
-        set_config_line('logLevel:', f'logLevel: {log_level}')
-        set_config_line('readTimeout:', f'readTimeout: {read_timeout}')
-        set_config_line('writeTimeout:', f'writeTimeout: {write_timeout}')
+        set_config_line('logLevel:', f'logLevel: {log_level}', required=True)
+        set_config_line('readTimeout:', f'readTimeout: {read_timeout}', required=True)
+        set_config_line('writeTimeout:', f'writeTimeout: {write_timeout}', required=True)
         
         return redirect(f'/?message=Basic settings saved successfully&message_type=success&tab={tab}')
     except ValueError as e:
@@ -11794,7 +11814,7 @@ def save_hls():
         }
 
         for field_name, value in fields.items():
-            set_config_line(f'{field_name}:', f'{field_name}: {value}', insert_after='hls:')
+            set_config_line(f'{field_name}:', f'{field_name}: {value}', insert_after='hls:', required=True)
 
         demux_enabled = request.form.get('rtspDemuxMpegts') == 'true'
         demux_value = 'true' if demux_enabled else 'false'
@@ -13325,7 +13345,7 @@ def toggle_protocol():
             return jsonify({'success': False, 'error': 'Invalid protocol'}), 400
         
         value = 'yes' if enabled else 'no'
-        set_config_line(f'{protocol}:', f'{protocol}: {value}')
+        set_config_line(f'{protocol}:', f'{protocol}: {value}', required=True)
 
         # Turning WebRTC on also pins its signalling to loopback. Installs made
         # before WebRTC was exposed still carry `webrtcAddress: :8889` from the
@@ -13521,6 +13541,11 @@ def save_recording_settings():
         data = request.get_json()
         enabled = data.get('enabled', False)
         retention = data.get('retention', '168h')
+        if not isinstance(retention, str) or not retention.strip():
+            # JSON null (or a number) used to be written as `recordDeleteAfter: None` (ops #1863)
+            return jsonify({'success': False,
+                            'error': 'Recording settings not saved: retention must be a time such as 72h. '
+                                     f'{CONFIG_FILE} was left unchanged.'}), 400
         
         # Ensure retention has a time unit suffix (MediaMTX requires string like "72h" not just number)
         # If retention is just a number (like "0"), add "s" suffix
@@ -17682,8 +17707,13 @@ def update_simulator_conf_text(text, source_ip, interface):
     if not valid_simulator_interface(interface):
         raise ValueError('Invalid network interface name')
     source_ip = str(ipaddress.ip_address(str(source_ip)))  # ValueError if it is not an IP address
-    text = re.sub(r'^SOURCE_IP=.*', lambda m: f'SOURCE_IP={source_ip}', text, flags=re.MULTILINE)
-    text = re.sub(r'^INTERFACE=.*', lambda m: f'INTERFACE={interface}', text, flags=re.MULTILINE)
+    # A conf with no SOURCE_IP= or INTERFACE= line used to come back unchanged, and the root
+    # script then refused with "Set SOURCE_IP ..." although the console said it had set it
+    # (ops #1863). Add the line when it is missing.
+    for key, value in (('SOURCE_IP', source_ip), ('INTERFACE', interface)):
+        text, n = re.subn(rf'^{key}=.*', lambda m, k=key, v=value: f'{k}={v}', text, flags=re.MULTILINE)
+        if not n:
+            text = text + ('' if not text or text.endswith('\n') else '\n') + f'{key}={value}\n'
     return text
 
 
