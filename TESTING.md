@@ -352,6 +352,38 @@ For encrypted RTMPS (requires Caddy SSL):
 
 ---
 
+## Every setting saves, on every Configuration tab (release box step, ops #1819)
+
+A user could not save an SRT passphrase or turn on secure RTSP because one line in `mediamtx.yml`
+had no value, and no test had tried that file. This step closes the gap. Do it on a box for every
+release, once on a box that has certificates (Caddy ran) and once on a box that does not.
+
+For each tab below: change **every** field to a new value, press Save, **see the message**, then
+read the value back from `/usr/local/etc/mediamtx.yml` (it is under `pathDefaults:` for the SRT
+passphrases and `rtspDemuxMpegts`). Then press Restart in Service Control. The value must still be
+there, MediaMTX must be healthy (`systemctl is-active mediamtx`, API answers) and a test stream must play.
+
+| Tab | Fields to change | Where to read it back |
+|---|---|---|
+| Basic Settings | Log Level, Read Timeout, Write Timeout | `logLevel`, `readTimeout`, `writeTimeout` |
+| Protocols | RTSP port, RTSP Transport (all three menu values), RTSP Encryption, RTSPS port, RTMP port, RTMP Encryption, RTMPS port, HLS port, SRT port, **SRT Publish Passphrase, SRT Read Passphrase**, WebRTC port, WebRTC Encryption, WebRTC Additional Hosts | the matching keys, `pathDefaults` for the passphrases |
+| Protocols | the on/off switches for RTSP, RTMP, HLS, WebRTC, SRT | `rtsp:`, `rtmp:`, `hls:`, `webrtc:`, `srt:` |
+| HLS Tuning | Variant, Segment Count, Segment Duration, Part Duration, Segment Max Size, Always Remux, Muxer Close After, Write Queue Size, MPEG-TS demux | the `hls*` keys, `writeQueueSize`, `pathDefaults.rtspDemuxMpegts` |
+| Recordings | Auto-Record, Auto-Delete | `pathDefaults.record`, `recordDeleteAfter` |
+| Users & Auth | add a stream user (empty password and set password), edit, revoke | `authInternalUsers` |
+| Web Users | add a user (try the password `admin`: it must be refused), change your own password | `/opt/mediamtx-webeditor/users.json` |
+
+Do each Protocols save in these three states of the file (edit it by hand first, then reload the page):
+1. `rtspServerKey:` and `rtspServerCert:` **missing**, **empty** (`rtspServerKey:` and nothing after it) and **set** to real files.
+2. `srtPublishPassphrase:` and `srtReadPassphrase:` under `pathDefaults:` **missing**, **empty** and **set**.
+3. Turn RTSP Encryption to Optional. With no certificate the page must say "Cannot enable RTSP encryption: Certificate paths not configured" and change nothing. With a certificate it must save.
+
+A save that shows a Python error (`NoneType`, `object has no attribute`), shows "saved" while the file is unchanged, or turns the page into HTTP 500 is a failed row.
+
+For the T&E issue body (one line per candidate): `Every setting saves: all Configuration tabs, cert lines missing/empty/set, SRT passphrases missing/empty/set, read back from mediamtx.yml, restart, MediaMTX healthy [pass|fail] box: <box>`.
+
+Automatic test (runs on every PR): `tests/test_settings_matrix_ops1819.py`. It posts every field of Basic Settings, Protocols, HLS Tuning, the protocol switches, Recording and the user and sign-in forms with each optional line missing, empty and set, and loads the whole page for each. A case that fails today is written as an `expectedFailure` that names the ops issue that fixes it; when the fix lands the test reports "unexpected success" and the marker comes off.
+
 ## Troubleshooting
 
 **Stream not appearing in Active Streams:**
