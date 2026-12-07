@@ -239,3 +239,27 @@ def test_page_renders_with_an_empty_webrtc_address(editor):
     ed = editor(HEAD + KEYS_SET + "webrtcAddress:\n" + INFRATAK_TAIL)
     html = page(ed)
     assert 'name="webrtcAddress" value="8889"' in html
+
+
+# --- 4. What else reads or rewrites the passphrase lines ----------------------------------------
+
+@pytest.mark.parametrize('value', ['publish-pass-123', 'two words #tag 1', '1234567890'])
+def test_test_mode_toggle_takes_the_passphrase_out_and_puts_the_same_one_back(editor, value):
+    ed = editor(HEAD + KEYS_SET + INFRATAK_TAIL)
+    save(ed, rtspEncryption='no', srtPublishPassphrase=value, srtReadPassphrase=value)
+    client = admin_client(ed)
+    off = client.post('/api/srt-passphrase/toggle', json={'enabled': True})
+    assert off.status_code == 200
+    assert not stored(ed, 'srtPublishPassphrase')
+    on = client.post('/api/srt-passphrase/toggle', json={'enabled': False})
+    assert on.status_code == 200
+    assert stored(ed, 'srtPublishPassphrase') == value
+    assert stored(ed, 'srtReadPassphrase') == value
+
+
+def test_status_api_sees_a_passphrase_saved_on_an_infratak_config(editor):
+    ed = editor(HEAD + KEYS_SET + INFRATAK_TAIL)
+    save(ed, rtspEncryption='no', srtPublishPassphrase='publish-pass-123')
+    got = admin_client(ed).get('/api/srt-passphrase/status').get_json()
+    assert got['publishPassphrase'] == 'publish-pass-123'
+    assert got['readPassphrase'] == ''
