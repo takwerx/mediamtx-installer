@@ -1110,6 +1110,32 @@ CONFIG_LOAD_FAILED = ('Could not read mediamtx.yml, so nothing was saved. MediaM
 CONFIG_SAVE_FAILED = ('Could not write mediamtx.yml, so nothing was saved. Check the disk is not full and that the '
                       'console may write the file, then try again.')
 
+def plain_reason(err):
+    """A short plain reason for an error, taken from a fixed list of sentences. The raw exception text (a
+    Python message, a systemctl line, a path) is never shown to the user and never sent in an answer:
+    it goes to the log, and the message says where to look (Live Logs)."""
+    text = ' '.join(str(err).split()).lower()
+    for needle, reason in (
+            ('masked', 'the MediaMTX service is masked'),
+            ('no space left', 'the disk is full'),
+            ('read-only file system', 'the disk is read-only'),
+            ('permission denied', 'the console may not write there'),
+            ('not in sudoers', 'the console may not restart the service'),
+            ('interactive authentication', 'the console may not restart the service'),
+            ('not in allow-list', 'the console may not restart the service'),
+            ('denied', 'the console may not do that'),
+            ('could not be found', 'the MediaMTX service or a file was not found'),
+            ('no such file', 'the MediaMTX service or a file was not found'),
+            ('not found', 'the MediaMTX service or a file was not found'),
+            ('timed out', 'it took too long'),
+            ('timeout', 'it took too long'),
+            ('failed', 'MediaMTX did not come back up'),
+    ):
+        if needle in text:
+            return reason
+    return 'an unexpected problem'
+
+
 def _json_str(data, key):
     """data[key] as a stripped string; a missing or null value is '' (never None.strip())."""
     return str(data.get(key) or '').strip()
@@ -11603,8 +11629,8 @@ def flash_failure(what, err):
     """One plain sentence for a failed form save: what did not happen, the reason, what to do.
     Callers pass it through quote() because the text rides in the redirect URL; an unquoted
     '&', '#', '%' or a newline in a Python error would cut the message or break the redirect."""
-    reason = ' '.join(str(err).split())[:200] or 'no reason given'
-    return f'{what}: {reason}. Try again. If it repeats, open Live Logs for the cause.'
+    print(f'{what}: {err}', flush=True)  # the exact error goes to the log, the page gets plain words
+    return f'{what}: {plain_reason(err)}. Try again. If it repeats, open Live Logs for the cause.'
 
 
 @app.route('/save_basic', methods=['POST'])
@@ -11974,7 +12000,8 @@ def service_control(action):
             res = mtx_systemctl(action)
             if res.returncode != 0:
                 err = res.stderr.decode('utf-8', 'replace').strip() if isinstance(res.stderr, bytes) else str(res.stderr or '')
-                text = (f'Could not {action} MediaMTX: {err[:200] or "no reason given"}. '
+                print(f'systemctl {action} mediamtx failed: {err}', flush=True)
+                text = (f'Could not {action} MediaMTX: {plain_reason(err)}. '
                         'Open Live Logs to see why, then try again.')
                 return redirect(f'/?message={quote(text)}&message_type=danger&tab={tab}')
             action_past = 'stopped' if action == 'stop' else (action + 'ed')
@@ -13652,7 +13679,8 @@ def save_recording_settings():
             reply['warning'] = warning
         return jsonify(reply)
     except Exception as e:
-        return jsonify({'success': False, 'error': 'Recording settings were not saved: ' + str(e)[:200]}), 500
+        print(f'ERROR saving recording settings: {e}', flush=True)
+        return jsonify({'success': False, 'error': 'Recording settings were not saved: ' + plain_reason(e) + '. Try again. If it repeats, open Live Logs for the cause.'}), 500
 
 
 @app.route('/api/recordings/disk-usage')
@@ -15346,8 +15374,9 @@ def mtx_restart_warning():
         mtx_restart_checked()
         return ''
     except Exception as e:
-        return ('Saved to mediamtx.yml, but MediaMTX did not restart (' + str(e)[:200] +
-                '). Open Service Control and press Restart. If it fails again, restore a backup there.')
+        print(f'MediaMTX restart failed after a save: {e}', flush=True)
+        return ('Saved to mediamtx.yml, but MediaMTX did not restart (' + plain_reason(e) +
+                '). Open Service Control and press Restart. Live Logs shows why. If it fails again, restore a backup there.')
 
 
 def with_warning(payload, *warnings):
@@ -17252,11 +17281,12 @@ def api_netbird_disconnect():
     try:
         r = subprocess.run(['sudo', 'netbird', 'down'], capture_output=True, text=True, timeout=30)
         if r.returncode != 0:
-            why = ' '.join((r.stderr or r.stdout or 'no reason given').split())[:160]
-            return jsonify({'success': False, 'error': 'Netbird did not disconnect: ' + why + '. Check that Netbird is installed and running, then try again.'}), 500
+            print(f'netbird down failed: {r.stderr or r.stdout}', flush=True)
+            return jsonify({'success': False, 'error': 'Netbird did not disconnect: ' + plain_reason(r.stderr or r.stdout) + '. Check that Netbird is installed and running, then try again.'}), 500
         return jsonify({'success': True, **netbird_status()})
     except Exception as e:
-        return jsonify({'success': False, 'error': 'Netbird did not disconnect: ' + str(e)[:160]}), 500
+        print(f'ERROR disconnecting Netbird: {e}', flush=True)
+        return jsonify({'success': False, 'error': 'Netbird did not disconnect: ' + plain_reason(e) + '. Check that Netbird is installed and running, then try again.'}), 500
 
 @app.route('/api/external-sources')
 @login_required

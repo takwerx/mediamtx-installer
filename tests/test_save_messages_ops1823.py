@@ -460,15 +460,16 @@ class FormSavesTellTheTruth(ConsoleCase):
         self.assertEqual(kind, 'danger')
         self.assertNotIn('Invalid YAML syntax', msg)
         self.assertIn('valid but was not saved', msg)
-        self.assertIn('Permission denied', msg)
+        self.assertIn('the console may not write there', msg)
+        self.assertNotIn('Permission denied', msg, 'the raw Python text stays in the log')
 
     def test_yaml_with_no_text_sent_is_a_message_not_a_crash(self):
         msg, kind = flash(self.client.post('/save_yaml', data={}))
         self.assertEqual(kind, 'danger')
         self.assertIn('Nothing was saved', msg)
 
-    def test_a_failure_text_with_and_hash_and_percent_arrives_whole(self):
-        boom = RuntimeError('disk said: a&b #1 100% done\nline two')
+    def test_a_failure_gives_plain_words_and_the_raw_text_goes_to_the_log(self):
+        boom = RuntimeError('disk said: a&b #1 100% done\nline two /secret/path')
         for route, form, patch_name in (
                 ('/save_basic', {'logLevel': 'info', 'readTimeout': '10s', 'writeTimeout': '10s'}, 'set_config_line'),
                 ('/save_hls', {}, 'set_config_line'),
@@ -477,15 +478,16 @@ class FormSavesTellTheTruth(ConsoleCase):
                 with mock.patch.object(self.mod, patch_name, side_effect=boom):
                     msg, kind = flash(self.client.post(route, data=form))
                 self.assertEqual(kind, 'danger')
-                self.assertIn('a&b #1 100% done line two', msg)
-                self.assertIn('Try again', msg)
+                self.assertIn('an unexpected problem. Try again.', msg)
+                self.assertNotIn('secret', msg)
+                self.assertNotIn('Traceback', msg)
                 self.assertIn('Live Logs', msg)
 
     def test_service_restart_failure_says_what_to_do_not_a_python_error(self):
         self.mod.mtx_systemctl = lambda action: subprocess.CompletedProcess(['x'], 1, b'', b'Unit mediamtx.service is masked.')
         msg, kind = flash(self.client.post('/service/restart'))
         self.assertEqual(kind, 'danger')
-        self.assertIn('Could not restart MediaMTX: Unit mediamtx.service is masked.', msg)
+        self.assertIn('Could not restart MediaMTX: the MediaMTX service is masked.', msg)
         self.assertIn('Live Logs', msg)
         self.assertNotIn('CalledProcessError', msg)
         self.assertNotIn('non-zero exit status', msg)
@@ -578,6 +580,33 @@ class SavedButMediaMTXDidNotRestart(ConsoleCase):
         self.assertEqual(kind, 'warning')
         self.assertTrue(msg.startswith('Backup restored to mediamtx.yml, but MediaMTX did not restart'), msg)
         self.assertEqual(self.config(), CONFIG)
+
+
+class PlainReasons(ConsoleCase):
+    """The page gets plain words from a fixed list; the raw error goes to the log."""
+
+    def test_known_causes_get_their_sentence(self):
+        for raw, want in (
+                ('Failed to restart MediaMTX: Unit mediamtx.service is masked.', 'masked'),
+                ("[Errno 28] No space left on device: '/usr/local/etc/mediamtx.yml'", 'disk is full'),
+                ('[Errno 13] Permission denied: /usr/local/etc/mediamtx.yml', 'may not write'),
+                ('takwerx_broker: DENIED: path not in allow-list: /tmp/x', 'may not restart'),
+                ('Unit mediamtx.service could not be found.', 'not found'),
+                ('Command timed out after 25 seconds', 'too long'),
+                ('Job for mediamtx.service failed because the control process exited with error code.', 'did not come back up')):
+            with self.subTest(raw=raw):
+                self.assertIn(want, self.mod.plain_reason(raw))
+
+    def test_an_unknown_error_is_not_echoed(self):
+        raw = "KeyError: 'secret-token' at /opt/mediamtx-webeditor/x.py line 9"
+        self.assertEqual(self.mod.plain_reason(raw), 'an unexpected problem')
+
+    def test_a_failed_restart_warning_has_plain_words_not_the_systemctl_line(self):
+        self.fail_restart('Unit mediamtx.service is masked. /etc/systemd/system/x')
+        body = self.client.post('/api/recordings/settings', json={'enabled': True, 'retention': '24h'}).get_json()
+        self.assertIn('(the MediaMTX service is masked)', body['warning'])
+        self.assertNotIn('/etc/systemd', body['warning'])
+        self.assertIn('Live Logs shows why', body['warning'])
 
 
 # --- 3. the message box, run in node on the page's own code -----------------------------------
