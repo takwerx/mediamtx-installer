@@ -16,9 +16,9 @@ save_hls, toggle_protocol, login, register, reset_password, change_password, add
 ku-band simulator on-for-source (+ the two root scripts), and the Install script's first login.
 Also the Recording and Users tabs, which the issue asked for.
 
-KNOWN_BUG tests: a case that fails on dev today is written as the test it should be, marked
-`expectedFailure`, and names the ops issue that fixes it. When the fix lands the test passes and
-unittest reports "unexpected success": take the marker off then.
+Bugs this matrix found (all fixed on dev, so these cases now run as plain tests): the Protocols
+save with empty cert lines (ops #1818), the console page 500 on an empty listener address (ops #1862)
+and saves that said "saved" but wrote nothing when the line was missing (ops #1863).
 
 Run: python3 -I -m pytest tests/test_settings_matrix_ops1819.py -q   (needs flask, ruamel.yaml, psutil)
 """
@@ -36,11 +36,6 @@ from test_download_pins import EditorTestCase  # noqa: E402
 from test_console_security import run_sim_script  # noqa: E402
 
 from ruamel.yaml import YAML  # noqa: E402
-
-# Ops issues that own the bugs these tests expose (see KNOWN_BUG).
-OPS_RTSPS_EMPTY_CERT = 'ops #1818'
-OPS_PAGE_EMPTY_ADDRESS = 'ops #1862'
-OPS_SILENT_NO_WRITE = 'ops #1863'
 
 # A complete config: every key the three forms save is present.
 BASE = """logLevel: info
@@ -99,20 +94,21 @@ def flash(resp):
     return q.get('message', [''])[0], q.get('message_type', [''])[0]
 
 
-def known_bug(issue):
-    """The test is right and the console is wrong today; `issue` owns the fix."""
-    def wrap(fn):
-        fn.__doc__ = 'KNOWN BUG, fixed in %s. %s' % (issue, fn.__doc__ or '')
-        return unittest.expectedFailure(fn)
-    return wrap
-
-
 def value_of(text, key, indent=''):
     """The text after `key:` on its line ('' when empty), or None when the line is absent."""
     for line in text.splitlines():
         if line.startswith(indent + key + ':'):
             return line.split(':', 1)[1].strip()
     return None
+
+
+def parsed_value(text, key, indent=''):
+    """The value of the `key` line as YAML reads it (a string), '' when empty, None when absent.
+    A passphrase like 0123456789 must be quoted in the file: unquoted, YAML reads it as a number."""
+    line = value_of(text, key, indent)
+    if line is None:
+        return None
+    return YAML().load('k: ' + line)['k'] if line else ''
 
 
 def with_line(text, key, state, value='', indent='', after=None):
@@ -247,7 +243,7 @@ class ProtocolsEveryField(MatrixCase):
                     self.assert_saved(resp, 'Protocol settings saved')
                     got = self.cfg()
                     for key, want in (('srtPublishPassphrase', pub), ('srtReadPassphrase', read)):
-                        have = value_of(got, key, '  ')
+                        have = parsed_value(got, key, '  ')
                         if want:
                             self.assertEqual(have, want, key)
                         else:
@@ -332,7 +328,6 @@ class ProtocolsEveryField(MatrixCase):
         before, resp = self.rtsps('missing')
         self.assert_refused(resp, before, 'Certificate paths not configured')
 
-    @known_bug(OPS_RTSPS_EMPTY_CERT)
     def test_rtsps_cert_lines_empty_says_certificate_paths_not_configured(self):
         for mode in ('optional', 'strict'):
             before, resp = self.rtsps('empty', mode)
@@ -424,7 +419,6 @@ class BasicEveryField(MatrixCase):
                 self.assert_saved(self.post('/save_basic', logLevel='warn', readTimeout='20s', writeTimeout='30s'), 'Basic settings saved')
                 self.assertEqual(value_of(self.cfg(), key), {'logLevel': 'warn', 'readTimeout': '20s', 'writeTimeout': '30s'}[key])
 
-    @known_bug(OPS_SILENT_NO_WRITE)
     def test_a_line_missing_from_the_file_is_added_or_the_save_says_it_could_not(self):
         for key, form_key in (('logLevel', 'debug'), ('readTimeout', '20s'), ('writeTimeout', '30s')):
             self.put(with_line(BASE, key, 'missing'))
@@ -496,7 +490,6 @@ class HlsEveryField(MatrixCase):
         resp = self.post('/save_hls', hlsVariant='lowLatency', hlsSegmentCount='3')
         self.assert_refused(resp, before, 'at least 7 segments')
 
-    @known_bug(OPS_SILENT_NO_WRITE)
     def test_hls_keys_with_no_hls_line_to_hang_them_on_are_added_or_the_save_says_it_could_not(self):
         self.put('logLevel: info\npaths:\n  all_others:\n')
         resp = self.client.post('/save_hls', data=HLS_FULL)
@@ -525,7 +518,6 @@ class ProtocolSwitches(MatrixCase):
                         self.assertEqual(value_of(self.cfg(), protocol), want)
                         self.assert_file_ok()
 
-    @known_bug(OPS_SILENT_NO_WRITE)
     def test_a_protocol_line_missing_from_the_file_is_added_or_the_toggle_says_it_could_not(self):
         for protocol in ('rtsp', 'rtmp', 'hls', 'webrtc', 'srt'):
             self.put(with_line(BASE, protocol, 'missing'))
@@ -573,7 +565,6 @@ class ListenerPort(MatrixCase):
                 self.assertFalse(self.mod.set_listen_address('rtspAddress', bad))
                 self.assertEqual(self.cfg(), before)
 
-    @known_bug(OPS_SILENT_NO_WRITE)
     def test_a_missing_line_is_added_or_set_listen_address_says_it_did_not(self):
         self.put(with_line(BASE, 'srtAddress', 'missing'))
         if self.mod.set_listen_address('srtAddress', '2222'):
@@ -626,7 +617,6 @@ class PageRendersWithEmptyValues(MatrixCase):
     def test_listener_addresses_missing(self):
         self.assertEqual(self.renders(ADDRESS_KEYS, ('missing',)), [])
 
-    @known_bug(OPS_PAGE_EMPTY_ADDRESS)
     def test_listener_addresses_empty(self):
         self.assertEqual(self.renders(ADDRESS_KEYS, ('empty',)), [])
 
@@ -664,7 +654,6 @@ class RecordingSettings(MatrixCase):
         self.assertEqual(value_of(self.cfg(), 'record', '  '), 'yes')
         self.assert_file_ok()
 
-    @known_bug(OPS_SILENT_NO_WRITE)
     def test_retention_empty_or_null_never_writes_nothing_or_the_word_none(self):
         for retention in ('', None):
             self.put(BASE)
@@ -831,7 +820,6 @@ class KuBandSimulator(MatrixCase):
                 self.assertIn('error', resp.get_json())
                 self.assertEqual(self.ran, [])
 
-    @known_bug(OPS_SILENT_NO_WRITE)
     def test_a_trimmed_conf_without_the_two_lines_still_ends_with_both_set(self):
         # `update_simulator_conf_text` only rewrites lines that exist; a conf with a comment only used to keep no IP at all.
         open(os.path.join(self.sim, 'ku_band_simulator.conf'), 'w').write('# only a comment\nDELAY_MS=500\n')
