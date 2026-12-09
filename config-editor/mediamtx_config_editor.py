@@ -12408,6 +12408,15 @@ def _preflight_remote_target(host, port, protocol, timeout=6):
     finally:
         s.close()
 
+def srt_passphrase_args(passphrase):
+    """ffmpeg arguments that carry an SRT passphrase (ops #1869).
+
+    Never put the passphrase in the srt:// URL. ffmpeg 4.4 to 6.1 (Ubuntu 22.04 and 24.04, Debian 12)
+    do not URL-decode it, so a raw `&` or `#` cuts it short and a quoted one (%26) is sent as typed;
+    only ffmpeg 7.1 (Rocky 9) decodes it. The -passphrase option takes the text as it is, on every
+    version, and no URL rules apply. Put these arguments before the output URL."""
+    return ['-passphrase', passphrase] if passphrase else []
+
 @app.route('/api/test/stream/start/<filename>', methods=['POST'])
 @login_required
 def start_test_stream(filename):
@@ -12434,10 +12443,8 @@ def start_test_stream(filename):
         if config and 'pathDefaults' in config:
             srt_passphrase = config['pathDefaults'].get('srtPublishPassphrase', '') or ''
         
-        # Build SRT URL with passphrase
+        # Build the SRT URL. The passphrase goes in as an ffmpeg option, not in the URL (ops #1869).
         srt_url = 'srt://localhost:8890?streamid=publish:teststream'
-        if srt_passphrase:
-            srt_url += f'&passphrase={srt_passphrase}'
         
         # Start FFmpeg streaming via SRT
         # Use stream copy for minimal CPU usage
@@ -12451,6 +12458,7 @@ def start_test_stream(filename):
             '-c', 'copy',
             '-mpegts_flags', 'system_b',
             '-f', 'mpegts',
+            *srt_passphrase_args(srt_passphrase),
             srt_url
         ]
         
@@ -12681,12 +12689,14 @@ def start_remote_push():
             streamid = (data.get('streamid') or '').strip()
             passphrase = data.get('passphrase') or ''
 
+            # The passphrase goes in as an ffmpeg option, not in the URL (ops #1869). The stream id has to stay
+            # in the URL (ffmpeg's own -streamid option is a different thing). ffmpeg 4.4 to 6.1 send a quoted
+            # %3A as typed and the server refuses the connection, so the colon and slash of `publish:path`
+            # stay as they are; `&`, `#`, `%` and space are still quoted (only ffmpeg 7.1 decodes those).
             srt_url = f'srt://{host}:{port}'
             params = []
             if streamid:
-                params.append('streamid=' + quote(streamid, safe=''))
-            if passphrase:
-                params.append('passphrase=' + quote(passphrase, safe=''))
+                params.append('streamid=' + quote(streamid, safe=':/'))
             if conn_timeout > 0:
                 params.append('timeout=' + str(conn_timeout * 1000000))  # µs; omit = no timeout
             if params:
@@ -12697,6 +12707,7 @@ def start_remote_push():
                 '-c', 'copy',
                 '-mpegts_flags', 'system_b',
                 '-f', 'mpegts',
+                *srt_passphrase_args(passphrase),
                 srt_url,
             ]
             display_target = f'srt://{host}:{port}'
@@ -15865,8 +15876,6 @@ def test_mediamtx_upgrade():
             srt_passphrase = config['pathDefaults'].get('srtPublishPassphrase', '') or ''
         
         srt_url = f'srt://localhost:8890?streamid=publish:{test_path}'
-        if srt_passphrase:
-            srt_url += f'&passphrase={srt_passphrase}'
         
         cmd = [
             'ffmpeg', '-re', '-stream_loop', '0',
@@ -15874,6 +15883,7 @@ def test_mediamtx_upgrade():
             '-map', '0', '-c', 'copy',
             '-mpegts_flags', 'system_b',
             '-f', 'mpegts', '-t', '15',
+            *srt_passphrase_args(srt_passphrase),
             srt_url
         ]
         
