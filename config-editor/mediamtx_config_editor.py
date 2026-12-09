@@ -2944,7 +2944,7 @@ HTML_TEMPLATE = '''
                             <div class="alert alert-warning" style="margin-top: 12px;">
                                 <strong>⚠️ Certificates Not Configured!</strong><br>
                                 Setting encryption to "Optional" or "Strict" without certificates will cause MediaMTX to crash.<br>
-                                <strong>Do not change from "No"</strong> until you run the Caddy installer to obtain Let's Encrypt certificates.
+                                <strong>Do not change from "No"</strong> until a certificate is set (see the note below: infra-TAK sets it by itself; on a stand-alone box run the Caddy installer).
                             </div>
                             {% endif %}
                         </div>
@@ -2996,7 +2996,7 @@ HTML_TEMPLATE = '''
                     </div>
                     {% else %}
                     <div class="alert alert-warning">
-                        <strong>⚠ Certificates Not Configured:</strong> Run the Caddy installer to automatically configure Let's Encrypt certificates for RTSPS encryption.
+                        <strong>⚠ No certificate set for RTSPS:</strong> On infra-TAK, the console sets it by itself once the box has a certificate (Caddy's Let's Encrypt certificate, or one you uploaded as a custom certificate). If it stays empty, restart the console. On a stand-alone box, run the Caddy installer.
                     </div>
                     {% endif %}
                     
@@ -3019,8 +3019,8 @@ HTML_TEMPLATE = '''
                     {% else %}
                     <!-- No certificates - show warning, disable encryption -->
                     <input type="hidden" name="hlsEncryption" value="no">
-                    <div class="alert alert-warning">
-                        <strong>⚠ Certificates Not Configured:</strong> Run the Caddy installer to automatically configure Let's Encrypt certificates for HTTPS encryption for HLS streams.
+                    <div class="alert alert-info">
+                        <strong>HLS HTTPS is served by Caddy:</strong> MediaMTX serves HLS over plain HTTP here, and Caddy in front of it (infra-TAK, or the Caddy installer) adds HTTPS. No certificate is needed in this tab. Without Caddy in front, run the Caddy installer to get HTTPS for HLS.
                     </div>
                     {% endif %}
                     
@@ -3048,7 +3048,7 @@ HTML_TEMPLATE = '''
                             <div class="alert alert-warning" style="margin-top: 12px;">
                                 <strong>⚠️ Certificates Not Configured!</strong><br>
                                 Setting encryption to "Optional" or "Strict" without certificates will cause MediaMTX to crash.<br>
-                                <strong>Do not change from "No"</strong> until you run the Caddy installer to obtain Let's Encrypt certificates.
+                                <strong>Do not change from "No"</strong> until a certificate is set (see the note below: infra-TAK sets it by itself; on a stand-alone box run the Caddy installer).
                             </div>
                             {% endif %}
                         </div>
@@ -3100,7 +3100,7 @@ HTML_TEMPLATE = '''
                     </div>
                     {% else %}
                     <div class="alert alert-warning">
-                        <strong>⚠ Certificates Not Configured:</strong> Run the Caddy installer to automatically configure Let's Encrypt certificates for RTMPS encryption.
+                        <strong>⚠ No certificate set for RTMPS:</strong> On infra-TAK, the console sets it by itself once the box has a certificate (Caddy's Let's Encrypt certificate, or one you uploaded as a custom certificate). If it stays empty, restart the console. On a stand-alone box, run the Caddy installer.
                     </div>
                     {% endif %}
                     
