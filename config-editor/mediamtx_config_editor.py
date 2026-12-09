@@ -3274,8 +3274,12 @@ HTML_TEMPLATE = '''
                     <h3 style="margin-top: 30px;">Write Queue</h3>
                     <div class="form-group">
                         <label>Write Queue Size</label>
-                        <input type="number" name="writeQueueSize" value="{{ config.get('writeQueueSize', 512) }}" min="64" max="4096" step="64" placeholder="512">
-                        <p class="help-text">Buffer size for writing to clients. Increase if you see dropped frames on slow connections. <strong>Default:</strong> 512. <strong>Satellite:</strong> 1024-2048.</p>
+                        {% set wq_now = config.get('writeQueueSize', 512)|string|trim %}
+                        <select name="writeQueueSize">
+                            {% if wq_now not in write_queue_sizes|map('string')|list %}<option value="{{ wq_now }}" selected>{{ wq_now }} (MediaMTX refuses this number: pick one below)</option>{% endif %}
+                            {% for n in write_queue_sizes %}<option value="{{ n }}"{% if wq_now == n|string %} selected{% endif %}>{{ n }}</option>{% endfor %}
+                        </select>
+                        <p class="help-text">Buffer size for writing to clients. Increase if you see dropped frames on slow connections. MediaMTX only accepts a power of two (64, 128, 256, 512, 1024, 2048, 4096). <strong>Default:</strong> 512. <strong>Satellite:</strong> 1024-2048.</p>
                     </div>
 
                     <button type="submit" class="btn btn-primary">Save HLS Settings & Restart MediaMTX</button>
@@ -9516,6 +9520,18 @@ def config_port(value, label):
         raise ValueError(f'Invalid value for {label}')
     return text
 
+# MediaMTX stops at start with "'writeQueueSize' must be a power of two" for any other number, and the
+# service then restarts every 5 seconds with every stream down (ops #1884). The page offers these.
+WRITE_QUEUE_SIZES = (64, 128, 256, 512, 1024, 2048, 4096)
+
+def config_write_queue_size(value):
+    """Return the Write Queue Size as text when MediaMTX accepts it, else raise ValueError."""
+    text = '' if value is None else str(value).strip()
+    if text not in {str(n) for n in WRITE_QUEUE_SIZES}:
+        raise ValueError('Write Queue Size must be a power of two: ' + ', '.join(str(n) for n in WRITE_QUEUE_SIZES)
+                         + '. MediaMTX refuses any other number and would keep restarting.')
+    return text
+
 class ConfigLineMissing(ValueError):
     """A required line is not in mediamtx.yml and could not be added (ops #1863)."""
 
@@ -11617,7 +11633,8 @@ def index():
         logo_exists=logo_exists,
         rtsp_transport_mode=rtsp_transport_mode,
         pending_count=pending_count,
-        hls_tuning=hls_player_tuning_js()
+        hls_tuning=hls_player_tuning_js(),
+        write_queue_sizes=WRITE_QUEUE_SIZES
     )
 
 @app.route('/save_basic', methods=['POST'])
@@ -11829,7 +11846,7 @@ def save_hls():
         hls_segment_max_size = config_value(request.form.get('hlsSegmentMaxSize', '50M'), CFG_SIZE, 'Segment Max Size')
         hls_always_remux = config_value(request.form.get('hlsAlwaysRemux', 'no'), r'yes|no', 'Always Remux')
         hls_muxer_close_after = config_value(request.form.get('hlsMuxerCloseAfter', '60s'), CFG_DURATION, 'Muxer Close After')
-        write_queue_size = config_value(request.form.get('writeQueueSize', '512'), CFG_INT, 'Write Queue Size')
+        write_queue_size = config_write_queue_size(request.form.get('writeQueueSize', '512'))
 
         # MediaMTX hard-requires >=7 segments for Low-Latency HLS. Below that the
         # muxer is created then instantly destroyed ("Low-Latency HLS requires at
