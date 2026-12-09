@@ -14392,7 +14392,7 @@ VENV_PINS = {
     'certifi': '2026.11.20',
     'charset-normalizer': '3.5.3',
     'click': '8.5.1',
-    'idna': '3.20',
+    'idna': '3.21',
     'itsdangerous': '2.2.0',
     'requests': '2.34.2',
     'ruamel.yaml': '0.19.1',
