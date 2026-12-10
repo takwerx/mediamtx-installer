@@ -463,6 +463,17 @@ class FormSavesTellTheTruth(ConsoleCase):
         self.assertIn('the console may not write there', msg)
         self.assertNotIn('Permission denied', msg, 'the raw Python text stays in the log')
 
+    def test_yaml_with_no_settings_is_refused_and_the_file_is_kept(self):
+        """Empty text, only comments, or a bare word is valid YAML but would wipe every setting."""
+        before = self.config()
+        for text in ('', '   \n\n', '# only a comment\n', 'hello\n', '- a\n- b\n'):
+            with self.subTest(text=text):
+                msg, kind = flash(self.client.post('/save_yaml', data={'yaml_content': text}))
+                self.assertEqual(kind, 'danger')
+                self.assertIn('Nothing was saved', msg)
+                self.assertIn('no settings', msg)
+                self.assertEqual(self.config(), before)
+
     def test_yaml_with_no_text_sent_is_a_message_not_a_crash(self):
         msg, kind = flash(self.client.post('/save_yaml', data={}))
         self.assertEqual(kind, 'danger')

@@ -12097,11 +12097,17 @@ def save_yaml():
     except Exception as e:
         return redirect(f'/?message={quote("Invalid YAML syntax: " + str(e)[:300] + " Nothing was saved. Fix the line named above and press Save again.")}&message_type=danger&tab={tab}')
 
+    if not isinstance(parsed, dict) or not parsed:
+        # An empty box (only comments, or a bare word) is valid YAML, but writing it would leave
+        # mediamtx.yml with no settings: MediaMTX would start on its defaults and lose every login
+        # and path (ops #1823).
+        return redirect(f'/?message={quote("Nothing was saved: the text has no settings in it. Saving it would remove every MediaMTX setting, including the logins. Reload the page to get the current file back.")}&message_type=danger&tab={tab}')
+
     try:
         # Create backup
         backup_file = os.path.join(BACKUP_DIR, f'mediamtx.yml.{datetime.now().strftime("%Y%m%d_%H%M%S")}')
         subprocess.run(['cp', CONFIG_FILE, backup_file], check=True)
-        
+
         # Save new content (preserves all comments and formatting)
         with open(CONFIG_FILE, 'w') as f:
             f.write(yaml_content)
