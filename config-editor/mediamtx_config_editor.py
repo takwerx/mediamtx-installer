@@ -40,7 +40,7 @@ def add_no_cache_headers(response):
     return response
 
 # Version - used by auto-update checker
-CURRENT_VERSION = "v2.1.25"
+CURRENT_VERSION = "v2.1.26"
 GITHUB_REPO = "takwerx/mediamtx-installer"
 GITHUB_RAW_URL = f"https://raw.githubusercontent.com/{GITHUB_REPO}/main/config-editor/mediamtx_config_editor.py"
 GITHUB_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
@@ -2944,7 +2944,7 @@ HTML_TEMPLATE = '''
                             <div class="alert alert-warning" style="margin-top: 12px;">
                                 <strong>⚠️ Certificates Not Configured!</strong><br>
                                 Setting encryption to "Optional" or "Strict" without certificates will cause MediaMTX to crash.<br>
-                                <strong>Do not change from "No"</strong> until you run the Caddy installer to obtain Let's Encrypt certificates.
+                                <strong>Do not change from "No"</strong> until a certificate is set (see the note below: infra-TAK sets it by itself; on a stand-alone box run the Caddy installer).
                             </div>
                             {% endif %}
                         </div>
@@ -2996,7 +2996,7 @@ HTML_TEMPLATE = '''
                     </div>
                     {% else %}
                     <div class="alert alert-warning">
-                        <strong>⚠ Certificates Not Configured:</strong> Run the Caddy installer to automatically configure Let's Encrypt certificates for RTSPS encryption.
+                        <strong>⚠ No certificate set for RTSPS:</strong> On infra-TAK, the console sets it by itself once the box has a certificate (Caddy's Let's Encrypt certificate, or one you uploaded as a custom certificate). If it stays empty, restart the console. On a stand-alone box, run the Caddy installer.
                     </div>
                     {% endif %}
                     
@@ -3019,8 +3019,8 @@ HTML_TEMPLATE = '''
                     {% else %}
                     <!-- No certificates - show warning, disable encryption -->
                     <input type="hidden" name="hlsEncryption" value="no">
-                    <div class="alert alert-warning">
-                        <strong>⚠ Certificates Not Configured:</strong> Run the Caddy installer to automatically configure Let's Encrypt certificates for HTTPS encryption for HLS streams.
+                    <div class="alert alert-info">
+                        <strong>HLS HTTPS is served by Caddy:</strong> MediaMTX serves HLS over plain HTTP here, and Caddy in front of it (infra-TAK, or the Caddy installer) adds HTTPS. No certificate is needed in this tab. Without Caddy in front, run the Caddy installer to get HTTPS for HLS.
                     </div>
                     {% endif %}
                     
@@ -3048,7 +3048,7 @@ HTML_TEMPLATE = '''
                             <div class="alert alert-warning" style="margin-top: 12px;">
                                 <strong>⚠️ Certificates Not Configured!</strong><br>
                                 Setting encryption to "Optional" or "Strict" without certificates will cause MediaMTX to crash.<br>
-                                <strong>Do not change from "No"</strong> until you run the Caddy installer to obtain Let's Encrypt certificates.
+                                <strong>Do not change from "No"</strong> until a certificate is set (see the note below: infra-TAK sets it by itself; on a stand-alone box run the Caddy installer).
                             </div>
                             {% endif %}
                         </div>
@@ -3100,7 +3100,7 @@ HTML_TEMPLATE = '''
                     </div>
                     {% else %}
                     <div class="alert alert-warning">
-                        <strong>⚠ Certificates Not Configured:</strong> Run the Caddy installer to automatically configure Let's Encrypt certificates for RTMPS encryption.
+                        <strong>⚠ No certificate set for RTMPS:</strong> On infra-TAK, the console sets it by itself once the box has a certificate (Caddy's Let's Encrypt certificate, or one you uploaded as a custom certificate). If it stays empty, restart the console. On a stand-alone box, run the Caddy installer.
                     </div>
                     {% endif %}
                     
@@ -3274,8 +3274,12 @@ HTML_TEMPLATE = '''
                     <h3 style="margin-top: 30px;">Write Queue</h3>
                     <div class="form-group">
                         <label>Write Queue Size</label>
-                        <input type="number" name="writeQueueSize" value="{{ config.get('writeQueueSize', 512) }}" min="64" max="4096" step="64" placeholder="512">
-                        <p class="help-text">Buffer size for writing to clients. Increase if you see dropped frames on slow connections. <strong>Default:</strong> 512. <strong>Satellite:</strong> 1024-2048.</p>
+                        {% set wq_now = config.get('writeQueueSize', 512)|string|trim %}
+                        <select name="writeQueueSize">
+                            {% if wq_now not in write_queue_sizes|map('string')|list %}<option value="{{ wq_now }}" selected>{{ wq_now }} (MediaMTX refuses this number: pick one below)</option>{% endif %}
+                            {% for n in write_queue_sizes %}<option value="{{ n }}"{% if wq_now == n|string %} selected{% endif %}>{{ n }}</option>{% endfor %}
+                        </select>
+                        <p class="help-text">Buffer size for writing to clients. Increase if you see dropped frames on slow connections. MediaMTX only accepts a power of two (64, 128, 256, 512, 1024, 2048, 4096). <strong>Default:</strong> 512. <strong>Satellite:</strong> 1024-2048.</p>
                     </div>
 
                     <button type="submit" class="btn btn-primary">Save HLS Settings & Restart MediaMTX</button>
@@ -9516,6 +9520,18 @@ def config_port(value, label):
         raise ValueError(f'Invalid value for {label}')
     return text
 
+# MediaMTX stops at start with "'writeQueueSize' must be a power of two" for any other number, and the
+# service then restarts every 5 seconds with every stream down (ops #1884). The page offers these.
+WRITE_QUEUE_SIZES = (64, 128, 256, 512, 1024, 2048, 4096)
+
+def config_write_queue_size(value):
+    """Return the Write Queue Size as text when MediaMTX accepts it, else raise ValueError."""
+    text = '' if value is None else str(value).strip()
+    if text not in {str(n) for n in WRITE_QUEUE_SIZES}:
+        raise ValueError('Write Queue Size must be a power of two: ' + ', '.join(str(n) for n in WRITE_QUEUE_SIZES)
+                         + '. MediaMTX refuses any other number and would keep restarting.')
+    return text
+
 class ConfigLineMissing(ValueError):
     """A required line is not in mediamtx.yml and could not be added (ops #1863)."""
 
@@ -11617,7 +11633,8 @@ def index():
         logo_exists=logo_exists,
         rtsp_transport_mode=rtsp_transport_mode,
         pending_count=pending_count,
-        hls_tuning=hls_player_tuning_js()
+        hls_tuning=hls_player_tuning_js(),
+        write_queue_sizes=WRITE_QUEUE_SIZES
     )
 
 @app.route('/save_basic', methods=['POST'])
@@ -11829,7 +11846,7 @@ def save_hls():
         hls_segment_max_size = config_value(request.form.get('hlsSegmentMaxSize', '50M'), CFG_SIZE, 'Segment Max Size')
         hls_always_remux = config_value(request.form.get('hlsAlwaysRemux', 'no'), r'yes|no', 'Always Remux')
         hls_muxer_close_after = config_value(request.form.get('hlsMuxerCloseAfter', '60s'), CFG_DURATION, 'Muxer Close After')
-        write_queue_size = config_value(request.form.get('writeQueueSize', '512'), CFG_INT, 'Write Queue Size')
+        write_queue_size = config_write_queue_size(request.form.get('writeQueueSize', '512'))
 
         # MediaMTX hard-requires >=7 segments for Low-Latency HLS. Below that the
         # muxer is created then instantly destroyed ("Low-Latency HLS requires at
@@ -12408,6 +12425,15 @@ def _preflight_remote_target(host, port, protocol, timeout=6):
     finally:
         s.close()
 
+def srt_passphrase_args(passphrase):
+    """ffmpeg arguments that carry an SRT passphrase (ops #1869).
+
+    Never put the passphrase in the srt:// URL. ffmpeg 4.4 to 6.1 (Ubuntu 22.04 and 24.04, Debian 12)
+    do not URL-decode it, so a raw `&` or `#` cuts it short and a quoted one (%26) is sent as typed;
+    only ffmpeg 7.1 (Rocky 9) decodes it. The -passphrase option takes the text as it is, on every
+    version, and no URL rules apply. Put these arguments before the output URL."""
+    return ['-passphrase', passphrase] if passphrase else []
+
 @app.route('/api/test/stream/start/<filename>', methods=['POST'])
 @login_required
 def start_test_stream(filename):
@@ -12434,10 +12460,8 @@ def start_test_stream(filename):
         if config and 'pathDefaults' in config:
             srt_passphrase = config['pathDefaults'].get('srtPublishPassphrase', '') or ''
         
-        # Build SRT URL with passphrase
+        # Build the SRT URL. The passphrase goes in as an ffmpeg option, not in the URL (ops #1869).
         srt_url = 'srt://localhost:8890?streamid=publish:teststream'
-        if srt_passphrase:
-            srt_url += f'&passphrase={srt_passphrase}'
         
         # Start FFmpeg streaming via SRT
         # Use stream copy for minimal CPU usage
@@ -12451,6 +12475,7 @@ def start_test_stream(filename):
             '-c', 'copy',
             '-mpegts_flags', 'system_b',
             '-f', 'mpegts',
+            *srt_passphrase_args(srt_passphrase),
             srt_url
         ]
         
@@ -12681,12 +12706,14 @@ def start_remote_push():
             streamid = (data.get('streamid') or '').strip()
             passphrase = data.get('passphrase') or ''
 
+            # The passphrase goes in as an ffmpeg option, not in the URL (ops #1869). The stream id has to stay
+            # in the URL (ffmpeg's own -streamid option is a different thing). ffmpeg 4.4 to 6.1 send a quoted
+            # %3A as typed and the server refuses the connection, so the colon and slash of `publish:path`
+            # stay as they are; `&`, `#`, `%` and space are still quoted (only ffmpeg 7.1 decodes those).
             srt_url = f'srt://{host}:{port}'
             params = []
             if streamid:
-                params.append('streamid=' + quote(streamid, safe=''))
-            if passphrase:
-                params.append('passphrase=' + quote(passphrase, safe=''))
+                params.append('streamid=' + quote(streamid, safe=':/'))
             if conn_timeout > 0:
                 params.append('timeout=' + str(conn_timeout * 1000000))  # µs; omit = no timeout
             if params:
@@ -12697,6 +12724,7 @@ def start_remote_push():
                 '-c', 'copy',
                 '-mpegts_flags', 'system_b',
                 '-f', 'mpegts',
+                *srt_passphrase_args(passphrase),
                 srt_url,
             ]
             display_target = f'srt://{host}:{port}'
@@ -14364,7 +14392,7 @@ VENV_PINS = {
     'certifi': '2026.11.20',
     'charset-normalizer': '3.5.3',
     'click': '8.5.1',
-    'idna': '3.20',
+    'idna': '3.21',
     'itsdangerous': '2.2.0',
     'requests': '2.34.2',
     'ruamel.yaml': '0.19.1',
@@ -15865,8 +15893,6 @@ def test_mediamtx_upgrade():
             srt_passphrase = config['pathDefaults'].get('srtPublishPassphrase', '') or ''
         
         srt_url = f'srt://localhost:8890?streamid=publish:{test_path}'
-        if srt_passphrase:
-            srt_url += f'&passphrase={srt_passphrase}'
         
         cmd = [
             'ffmpeg', '-re', '-stream_loop', '0',
@@ -15874,6 +15900,7 @@ def test_mediamtx_upgrade():
             '-map', '0', '-c', 'copy',
             '-mpegts_flags', 'system_b',
             '-f', 'mpegts', '-t', '15',
+            *srt_passphrase_args(srt_passphrase),
             srt_url
         ]
         
