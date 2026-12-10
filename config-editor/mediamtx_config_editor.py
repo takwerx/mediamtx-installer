@@ -1180,12 +1180,15 @@ def admin_required(f):
     return decorated_function
 
 def admin_api_required(f):
-    """Admin-only API route that the page calls with fetch(). Signed out goes to the
-    login page, like login_required. A signed-in viewer gets a JSON 403, not the
-    redirect to the home page that admin_required gives (ops #1861)."""
+    """Admin-only API route that the page calls with fetch(). Signed out is answered like
+    login_required (JSON 401 for the page's fetch, the login page for a browser opening the
+    URL). A signed-in viewer gets a JSON 403, not the redirect to the home page that
+    admin_required gives (ops #1861, #1823)."""
     @wraps(f)
     def decorated_function(*args, **kwargs):
         if not session.get('logged_in'):
+            if request.path.startswith('/api/') and not _wants_a_page():
+                return _api_signed_out()
             return redirect(url_for('login'))
         if session.get('role') != 'admin':
             return jsonify({'success': False, 'error': 'Admin privileges required'}), 403
@@ -9571,6 +9574,12 @@ def read_yaml_users():
 
 _CFG_CONTROL_CHARS = re.compile(r'[\x00-\x1f\x7f]')
 
+
+class SettingRefused(ValueError):
+    """A value the form sent is refused. The text is ours, written for the user (it names the
+    field), so a form save shows it as it is. Any other error text is kept out of the page (flash_failure)."""
+
+
 def config_value(value, pattern, label):
     """Return `value` (trimmed) when it fully matches `pattern`, else raise ValueError.
 
@@ -9580,7 +9589,7 @@ def config_value(value, pattern, label):
     """
     text = '' if value is None else str(value).strip()
     if not re.fullmatch(pattern, text):
-        raise ValueError(f'Invalid value for {label}')
+        raise SettingRefused(f'Invalid value for {label}')
     return text
 
 CFG_PORT = r'\d{1,5}'
@@ -9592,7 +9601,7 @@ CFG_HOST_CHARS = r'[A-Za-z0-9._:\[\]-]*'
 def config_port(value, label):
     text = config_value(value, CFG_PORT, label)
     if not 1 <= int(text) <= 65535:
-        raise ValueError(f'Invalid value for {label}')
+        raise SettingRefused(f'Invalid value for {label}')
     return text
 
 # MediaMTX stops at start with "'writeQueueSize' must be a power of two" for any other number, and the
@@ -9603,7 +9612,7 @@ def config_write_queue_size(value):
     """Return the Write Queue Size as text when MediaMTX accepts it, else raise ValueError."""
     text = '' if value is None else str(value).strip()
     if text not in {str(n) for n in WRITE_QUEUE_SIZES}:
-        raise ValueError('Write Queue Size must be a power of two: ' + ', '.join(str(n) for n in WRITE_QUEUE_SIZES)
+        raise SettingRefused('Write Queue Size must be a power of two: ' + ', '.join(str(n) for n in WRITE_QUEUE_SIZES)
                          + '. MediaMTX refuses any other number and would keep restarting.')
     return text
 
@@ -9636,7 +9645,7 @@ def set_config_line(prefix, new_lines, insert_after=None, insert_before=None, re
         new_lines = [new_lines]
     for line in new_lines:
         if _CFG_CONTROL_CHARS.search(line):
-            raise ValueError('Config values cannot contain line breaks or control characters')
+            raise SettingRefused('Config values cannot contain line breaks or control characters')
     with open(CONFIG_FILE, 'r') as f:
         lines = f.readlines()
     out = []
@@ -10386,7 +10395,7 @@ def change_password():
     current_password = request.form.get('current_password')
     new_password = request.form.get('new_password')
     confirm_password = request.form.get('confirm_password')
-    tab = request.form.get('current_tab', 'account')
+    tab = clean_tab(request.form.get('current_tab'), 'account')
     
     username = session.get('username')
     users = load_users()
@@ -11739,18 +11748,34 @@ def index():
         write_queue_sizes=WRITE_QUEUE_SIZES
     )
 
+CONSOLE_TABS = ('dashboard', 'basic', 'protocols', 'hls', 'advanced', 'service', 'account',
+                'firewall', 'logs', 'recordings', 'sources', 'streamkeys', 'streams',
+                'styling', 'test', 'users', 'versions', 'webusers')
+
+
+def clean_tab(value, default):
+    """The tab a form came from, as one of our own fixed names. Whatever else the browser
+    sent (a link, a path, markup) gives `default`, so a redirect never carries a user value."""
+    for known in CONSOLE_TABS:
+        if value == known:
+            return known
+    return default
+
+
 def flash_failure(what, err):
     """One plain sentence for a failed form save: what did not happen, the reason, what to do.
     Callers pass it through quote() because the text rides in the redirect URL; an unquoted
     '&', '#', '%' or a newline in a Python error would cut the message or break the redirect."""
     print(f'{what}: {err}', flush=True)  # the exact error goes to the log, the page gets plain words
+    if isinstance(err, SettingRefused):  # our own sentence that names the field (ops #1819): show it
+        return f'{what}: {str(err).strip().rstrip(".")}. Fix that value and press Save again.'
     return f'{what}: {plain_reason(err)}. Try again. If it repeats, open Live Logs for the cause.'
 
 
 @app.route('/save_basic', methods=['POST'])
 @admin_required
 def save_basic():
-    tab = request.form.get('current_tab', 'basic')
+    tab = clean_tab(request.form.get('current_tab'), 'basic')
     
     try:
         # Create backup first
@@ -11778,7 +11803,7 @@ def save_basic():
 @app.route('/save_protocols', methods=['POST'])
 @admin_required
 def save_protocols():
-    tab = request.form.get('current_tab', 'protocols')
+    tab = clean_tab(request.form.get('current_tab'), 'protocols')
     
     try:
         # Create backup first
@@ -11817,7 +11842,7 @@ def save_protocols():
             config_value(webrtc_encryption, r'yes|no', 'WebRTC encryption')
         for label, raw in (('SRT Publish Passphrase', srt_publish), ('SRT Read Passphrase', srt_read)):
             if _CFG_CONTROL_CHARS.search(raw):
-                raise ValueError(f'{label} cannot contain line breaks or control characters')
+                raise SettingRefused(f'{label} cannot contain line breaks or control characters')
         
         # Validate RTSP encryption
         if rtsp_encryption in ['optional', 'strict']:
@@ -11946,7 +11971,7 @@ def save_protocols():
 @app.route('/save_hls', methods=['POST'])
 @admin_required
 def save_hls():
-    tab = request.form.get('current_tab', 'hls')
+    tab = clean_tab(request.form.get('current_tab'), 'hls')
     try:
         backup_file = os.path.join(BACKUP_DIR, f'mediamtx.yml.{datetime.now().strftime("%Y%m%d_%H%M%S")}')
         subprocess.run(['cp', CONFIG_FILE, backup_file], check=True)
@@ -12060,7 +12085,7 @@ def mediamtx_122_config_warnings(config):
 @admin_required
 def save_yaml():
     yaml_content = request.form.get('yaml_content')
-    tab = request.form.get('current_tab', 'advanced')
+    tab = clean_tab(request.form.get('current_tab'), 'advanced')
 
     if yaml_content is None:
         return redirect(f'/?message={quote("Nothing was saved: the page sent no YAML text. Reload the page and try again.")}&message_type=danger&tab={tab}')
@@ -12110,7 +12135,7 @@ def validate_yaml():
 @app.route('/service/<action>', methods=['POST'])
 @admin_required
 def service_control(action):
-    tab = request.form.get('current_tab', 'service')
+    tab = clean_tab(request.form.get('current_tab'), 'service')
     try:
         if action in ['start', 'stop', 'restart']:
             res = mtx_systemctl(action)
@@ -12130,7 +12155,7 @@ def service_control(action):
 @app.route('/backup', methods=['POST'])
 @admin_required
 def create_backup():
-    tab = request.form.get('current_tab', 'service')
+    tab = clean_tab(request.form.get('current_tab'), 'service')
     try:
         backup_file = os.path.join(BACKUP_DIR, f'mediamtx.yml.{datetime.now().strftime("%Y%m%d_%H%M%S")}')
         subprocess.run(['cp', CONFIG_FILE, backup_file], check=True)
@@ -12141,7 +12166,7 @@ def create_backup():
 @app.route('/restore/<backup_name>', methods=['POST'])
 @admin_required
 def restore_backup(backup_name):
-    tab = request.form.get('current_tab', 'service')
+    tab = clean_tab(request.form.get('current_tab'), 'service')
     try:
         backup_file = os.path.join(BACKUP_DIR, backup_name)
         if not os.path.exists(backup_file):
