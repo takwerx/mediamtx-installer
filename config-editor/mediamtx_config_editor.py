@@ -40,7 +40,7 @@ def add_no_cache_headers(response):
     return response
 
 # Version - used by auto-update checker
-CURRENT_VERSION = "v2.1.25-dev"
+CURRENT_VERSION = "v2.1.26-dev"
 GITHUB_REPO = "takwerx/mediamtx-installer"
 GITHUB_RAW_URL = f"https://raw.githubusercontent.com/{GITHUB_REPO}/main/config-editor/mediamtx_config_editor.py"
 GITHUB_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
@@ -1176,6 +1176,19 @@ def admin_required(f):
                 return jsonify({'success': False, 'ok': False,
                                 'error': 'Only an admin can change this. Sign in with an admin account and try again.'}), 403
             return redirect('/?message=Access denied: Admin privileges required&message_type=danger')
+        return f(*args, **kwargs)
+    return decorated_function
+
+def admin_api_required(f):
+    """Admin-only API route that the page calls with fetch(). Signed out goes to the
+    login page, like login_required. A signed-in viewer gets a JSON 403, not the
+    redirect to the home page that admin_required gives (ops #1861)."""
+    @wraps(f)
+    def decorated_function(*args, **kwargs):
+        if not session.get('logged_in'):
+            return redirect(url_for('login'))
+        if session.get('role') != 'admin':
+            return jsonify({'success': False, 'error': 'Admin privileges required'}), 403
         return f(*args, **kwargs)
     return decorated_function
 
@@ -3052,7 +3065,7 @@ HTML_TEMPLATE = '''
                             <div class="alert alert-warning" style="margin-top: 12px;">
                                 <strong>⚠️ Certificates Not Configured!</strong><br>
                                 Setting encryption to "Optional" or "Strict" without certificates will cause MediaMTX to crash.<br>
-                                <strong>Do not change from "No"</strong> until you run the Caddy installer to obtain Let's Encrypt certificates.
+                                <strong>Do not change from "No"</strong> until a certificate is set (see the note below: infra-TAK sets it by itself; on a stand-alone box run the Caddy installer).
                             </div>
                             {% endif %}
                         </div>
@@ -3104,7 +3117,7 @@ HTML_TEMPLATE = '''
                     </div>
                     {% else %}
                     <div class="alert alert-warning">
-                        <strong>⚠ Certificates Not Configured:</strong> Run the Caddy installer to automatically configure Let's Encrypt certificates for RTSPS encryption.
+                        <strong>⚠ No certificate set for RTSPS:</strong> On infra-TAK, the console sets it by itself once the box has a certificate (Caddy's Let's Encrypt certificate, or one you uploaded as a custom certificate). If it stays empty, restart the console. On a stand-alone box, run the Caddy installer.
                     </div>
                     {% endif %}
                     
@@ -3127,8 +3140,8 @@ HTML_TEMPLATE = '''
                     {% else %}
                     <!-- No certificates - show warning, disable encryption -->
                     <input type="hidden" name="hlsEncryption" value="no">
-                    <div class="alert alert-warning">
-                        <strong>⚠ Certificates Not Configured:</strong> Run the Caddy installer to automatically configure Let's Encrypt certificates for HTTPS encryption for HLS streams.
+                    <div class="alert alert-info">
+                        <strong>HLS HTTPS is served by Caddy:</strong> MediaMTX serves HLS over plain HTTP here, and Caddy in front of it (infra-TAK, or the Caddy installer) adds HTTPS. No certificate is needed in this tab. Without Caddy in front, run the Caddy installer to get HTTPS for HLS.
                     </div>
                     {% endif %}
                     
@@ -3156,7 +3169,7 @@ HTML_TEMPLATE = '''
                             <div class="alert alert-warning" style="margin-top: 12px;">
                                 <strong>⚠️ Certificates Not Configured!</strong><br>
                                 Setting encryption to "Optional" or "Strict" without certificates will cause MediaMTX to crash.<br>
-                                <strong>Do not change from "No"</strong> until you run the Caddy installer to obtain Let's Encrypt certificates.
+                                <strong>Do not change from "No"</strong> until a certificate is set (see the note below: infra-TAK sets it by itself; on a stand-alone box run the Caddy installer).
                             </div>
                             {% endif %}
                         </div>
@@ -3208,7 +3221,7 @@ HTML_TEMPLATE = '''
                     </div>
                     {% else %}
                     <div class="alert alert-warning">
-                        <strong>⚠ Certificates Not Configured:</strong> Run the Caddy installer to automatically configure Let's Encrypt certificates for RTMPS encryption.
+                        <strong>⚠ No certificate set for RTMPS:</strong> On infra-TAK, the console sets it by itself once the box has a certificate (Caddy's Let's Encrypt certificate, or one you uploaded as a custom certificate). If it stays empty, restart the console. On a stand-alone box, run the Caddy installer.
                     </div>
                     {% endif %}
                     
@@ -3226,13 +3239,13 @@ HTML_TEMPLATE = '''
                     <div class="form-group">
                         <label>SRT Publish Passphrase (for streaming TO server)</label>
                         <input type="text" name="srtPublishPassphrase" value="{% if 'pathDefaults' in config and config.pathDefaults.get('srtPublishPassphrase') is not none %}{{ config.pathDefaults.get('srtPublishPassphrase') }}{% endif %}" placeholder="Leave empty for no passphrase">
-                        <p class="help-text">Required when publishing/pushing streams via SRT (e.g., from OBS). Must be 10-79 characters or left blank.</p>
+                        <p class="help-text">Required when publishing/pushing streams via SRT (e.g., from OBS). Must be 10-79 characters or left blank. Now: <strong>{% if 'pathDefaults' in config and config.pathDefaults.get('srtPublishPassphrase') %}saved ({{ config.pathDefaults.get('srtPublishPassphrase')|string|length }} characters){% else %}not set{% endif %}</strong>.</p>
                     </div>
                     
                     <div class="form-group">
                         <label>SRT Read Passphrase (for viewing FROM server)</label>
                         <input type="text" name="srtReadPassphrase" value="{% if 'pathDefaults' in config and config.pathDefaults.get('srtReadPassphrase') is not none %}{{ config.pathDefaults.get('srtReadPassphrase') }}{% endif %}" placeholder="Leave empty for no passphrase">
-                        <p class="help-text">Required when viewing/pulling streams via SRT (e.g., from VLC). Must be 10-79 characters or left blank.</p>
+                        <p class="help-text">Required when viewing/pulling streams via SRT (e.g., from VLC). Must be 10-79 characters or left blank. Now: <strong>{% if 'pathDefaults' in config and config.pathDefaults.get('srtReadPassphrase') %}saved ({{ config.pathDefaults.get('srtReadPassphrase')|string|length }} characters){% else %}not set{% endif %}</strong>.</p>
                     </div>
                     
                     <div class="alert alert-info">
@@ -3247,7 +3260,7 @@ HTML_TEMPLATE = '''
                     <div class="form-row">
                         <div class="form-group">
                             <label>WebRTC Port</label>
-                            <input type="number" name="webrtcAddress" value="{{ config.get('webrtcAddress', ':8889').split(':')[1] if ':' in config.get('webrtcAddress', ':8889') else '8889' }}" placeholder="8889">
+                            <input type="number" name="webrtcAddress" value="{{ (config.get('webrtcAddress') or ':8889').split(':')[1] if ':' in (config.get('webrtcAddress') or ':8889') else '8889' }}" placeholder="8889">
                             <p class="help-text">HTTP port for signalling (WHEP). Media flows over UDP 8189.</p>
                         </div>
 
@@ -3382,8 +3395,12 @@ HTML_TEMPLATE = '''
                     <h3 style="margin-top: 30px;">Write Queue</h3>
                     <div class="form-group">
                         <label>Write Queue Size</label>
-                        <input type="number" name="writeQueueSize" value="{{ config.get('writeQueueSize', 512) }}" min="64" max="4096" step="64" placeholder="512">
-                        <p class="help-text">Buffer size for writing to clients. Increase if you see dropped frames on slow connections. <strong>Default:</strong> 512. <strong>Satellite:</strong> 1024-2048.</p>
+                        {% set wq_now = config.get('writeQueueSize', 512)|string|trim %}
+                        <select name="writeQueueSize">
+                            {% if wq_now not in write_queue_sizes|map('string')|list %}<option value="{{ wq_now }}" selected>{{ wq_now }} (MediaMTX refuses this number: pick one below)</option>{% endif %}
+                            {% for n in write_queue_sizes %}<option value="{{ n }}"{% if wq_now == n|string %} selected{% endif %}>{{ n }}</option>{% endfor %}
+                        </select>
+                        <p class="help-text">Buffer size for writing to clients. Increase if you see dropped frames on slow connections. MediaMTX only accepts a power of two (64, 128, 256, 512, 1024, 2048, 4096). <strong>Default:</strong> 512. <strong>Satellite:</strong> 1024-2048.</p>
                     </div>
 
                     <button type="submit" class="btn btn-primary">Save HLS Settings & Restart MediaMTX</button>
@@ -9578,7 +9595,23 @@ def config_port(value, label):
         raise ValueError(f'Invalid value for {label}')
     return text
 
-def set_config_line(prefix, new_lines, insert_after=None, insert_before=None):
+# MediaMTX stops at start with "'writeQueueSize' must be a power of two" for any other number, and the
+# service then restarts every 5 seconds with every stream down (ops #1884). The page offers these.
+WRITE_QUEUE_SIZES = (64, 128, 256, 512, 1024, 2048, 4096)
+
+def config_write_queue_size(value):
+    """Return the Write Queue Size as text when MediaMTX accepts it, else raise ValueError."""
+    text = '' if value is None else str(value).strip()
+    if text not in {str(n) for n in WRITE_QUEUE_SIZES}:
+        raise ValueError('Write Queue Size must be a power of two: ' + ', '.join(str(n) for n in WRITE_QUEUE_SIZES)
+                         + '. MediaMTX refuses any other number and would keep restarting.')
+    return text
+
+class ConfigLineMissing(ValueError):
+    """A required line is not in mediamtx.yml and could not be added (ops #1863)."""
+
+
+def set_config_line(prefix, new_lines, insert_after=None, insert_before=None, required=False):
     """Set a line in mediamtx.yml without a shell or sed.
 
     Every line that starts with `prefix` is replaced by the first of `new_lines`
@@ -9586,6 +9619,14 @@ def set_config_line(prefix, new_lines, insert_after=None, insert_before=None):
     replace. When no line matched, `new_lines` are inserted after the first line
     that starts with `insert_after`, or before the first that starts with
     `insert_before`. Returns True when the file was changed.
+
+    `required=True` is for a save that tells the user "saved" (ops #1863). Then the
+    line must end up in the file: when nothing matched and no anchor was found, a
+    top-level key (no leading space) is added before `paths:`, or at the end of the
+    file when there is no `paths:`. Any other line raises ConfigLineMissing (a
+    ValueError), so the save says "not saved" and the file stays as it was. Without
+    `required`, a missing line is still a quiet no-op: clearing a passphrase that
+    is not there, or an optional key, has nothing to say.
 
     This replaces `sed -i "s/^key: .*/key: {value}/"`: GNU sed reads `/`, `&`, `\\`,
     and the `e` and `w` flags inside the value, so a form value could run a command
@@ -9608,12 +9649,10 @@ def set_config_line(prefix, new_lines, insert_after=None, insert_before=None):
             out.append(line)
     if not found:
         anchor = insert_after if insert_after is not None else insert_before
-        if anchor is None:
-            return False
         block = [l + '\n' for l in new_lines]
         out2 = []
         done = False
-        for line in out:
+        for line in (out if anchor is not None else []):
             if not done and insert_before is not None and line.startswith(insert_before):
                 out2.extend(block)
                 done = True
@@ -9621,12 +9660,62 @@ def set_config_line(prefix, new_lines, insert_after=None, insert_before=None):
             if not done and insert_after is not None and line.startswith(insert_after):
                 out2.extend(block)
                 done = True
+        if not done and required:
+            key = (prefix or new_lines[0]).strip().rstrip(':')
+            if (prefix or new_lines[0])[:1] in (' ', '\t'):
+                raise ConfigLineMissing(f'not saved: {key} is not in mediamtx.yml')
+            out2 = list(out)
+            if out2 and not out2[-1].endswith('\n'):
+                out2[-1] += '\n'
+            at = next((i for i, l in enumerate(out2) if l.startswith('paths:')), len(out2))
+            out2[at:at] = block
+            done = True
         if not done:
             return False
         out = out2
     with open(CONFIG_FILE, 'w') as f:
         f.writelines(out)
     return True
+
+def _yaml_scalar(value):
+    """`value` as it must be written after `key: ` so YAML reads back the same text.
+
+    A passphrase like `abc #def`, `*x` or `a: b` is not a plain scalar: written as it
+    is, YAML drops the part after ` #` or fails to load. Those get single quotes.
+    """
+    try:
+        back = yaml.load('k: ' + value)
+        if isinstance(back, dict) and type(back.get('k')) is str and back['k'] == value:
+            return value
+    except Exception:
+        pass
+    return "'" + value.replace("'", "''") + "'"
+
+def set_path_default(key, value):
+    """Set `key` under pathDefaults in mediamtx.yml (a text edit, comments stay).
+
+    A value replaces an existing `  key:` line, else it is inserted after the first of
+    `overridePublisher`, `maxReaders` or the `pathDefaults:` line itself. The old code
+    knew only the first two, so a config whose pathDefaults held neither (every infra-TAK
+    template) took no passphrase and said nothing (ops #1818). An empty value only blanks
+    an existing line. Returns True when the file changed.
+    """
+    prefix = f'  {key}:'
+    if not value:
+        return set_config_line(prefix, prefix)
+    line = f'{prefix} {_yaml_scalar(value)}'
+    with open(CONFIG_FILE, 'r') as f:
+        text = f.read()
+    for anchor in ('  overridePublisher:', '  maxReaders:', 'pathDefaults:'):
+        if any(l.startswith(anchor) for l in text.splitlines()):
+            return set_config_line(prefix, line, insert_after=anchor)
+    return set_config_line(prefix, line)
+
+def read_path_default(key):
+    """What mediamtx.yml holds for `key` under pathDefaults, as text ('' when unset)."""
+    pd = (load_config() or {}).get('pathDefaults') or {}
+    val = pd.get(key)
+    return '' if val is None else str(val)
 
 def set_listen_address(field, port):
     """Change a listener's port while preserving whatever host it is bound to.
@@ -9647,7 +9736,7 @@ def set_listen_address(field, port):
         host = current.rsplit(':', 1)[0] if ':' in current else ''
         if not re.fullmatch(CFG_HOST_CHARS, host):
             host = ''
-        set_config_line(f'{field}:', f'{field}: {host}:{port}')
+        set_config_line(f'{field}:', f'{field}: {host}:{port}', required=True)
         return True
     except Exception as e:
         print(f"ERROR in set_listen_address({field}): {e}", flush=True)
@@ -11557,11 +11646,34 @@ def api_revoke_mediamtx_user():
     else:
         return jsonify({'success': False, 'error': CONFIG_SAVE_FAILED}), 500
 
+# The page shows each listener as a bare port. A line with no value (`rtspAddress:`) is None in YAML, and the
+# page template does `':' in config.rtspAddress`, which raised TypeError and turned the whole console into
+# HTTP 500 (ops #1862). Fill each one in, for the page only, with the MediaMTX default. The file is not touched.
+PAGE_LISTENER_DEFAULTS = {
+    'rtspAddress': ':8554',
+    'rtspsAddress': ':8322',
+    'hlsAddress': ':8888',
+    'srtAddress': ':8890',
+    'webrtcAddress': ':8889',
+}
+
+
+def fill_page_listener_defaults(config):
+    """Give every listener line the page reads a text value (the default when empty, missing or not text)."""
+    for key, default in PAGE_LISTENER_DEFAULTS.items():
+        value = config.get(key)
+        if value is None or not str(value).strip():
+            config[key] = default
+        elif not isinstance(value, str):
+            config[key] = str(value)
+    return config
+
+
 @app.route('/')
 @login_required
 def index():
     import time
-    
+
     # Retry loading config - can fail briefly after MediaMTX restart
     config = None
     for attempt in range(5):
@@ -11575,7 +11687,8 @@ def index():
     
     if config is None:
         return "Error loading configuration file", 500
-    
+    fill_page_listener_defaults(config)
+
     # Get YAML content for advanced editor
     with open(CONFIG_FILE, 'r') as f:
         yaml_content = f.read()
@@ -11622,7 +11735,8 @@ def index():
         logo_exists=logo_exists,
         rtsp_transport_mode=rtsp_transport_mode,
         pending_count=pending_count,
-        hls_tuning=hls_player_tuning_js()
+        hls_tuning=hls_player_tuning_js(),
+        write_queue_sizes=WRITE_QUEUE_SIZES
     )
 
 def flash_failure(what, err):
@@ -11649,9 +11763,9 @@ def save_basic():
         write_timeout = config_value(request.form.get('writeTimeout'), CFG_DURATION, 'Write Timeout')
         
         # Edit the lines in Python (avoid ruamel.yaml corruption, and never hand a form value to a shell)
-        set_config_line('logLevel:', f'logLevel: {log_level}')
-        set_config_line('readTimeout:', f'readTimeout: {read_timeout}')
-        set_config_line('writeTimeout:', f'writeTimeout: {write_timeout}')
+        set_config_line('logLevel:', f'logLevel: {log_level}', required=True)
+        set_config_line('readTimeout:', f'readTimeout: {read_timeout}', required=True)
+        set_config_line('writeTimeout:', f'writeTimeout: {write_timeout}', required=True)
         
         return redirect(f'/?message={quote("Basic settings saved to mediamtx.yml. They apply after MediaMTX restarts: press Restart in Service Control.")}&message_type=success&tab={tab}')
     except ValueError as e:
@@ -11708,9 +11822,10 @@ def save_protocols():
         # Validate RTSP encryption
         if rtsp_encryption in ['optional', 'strict']:
             # Check if certificates exist
-            config = load_config()
-            cert_key = config.get('rtspServerKey', '').strip()
-            cert_file = config.get('rtspServerCert', '').strip()
+            # `rtspServerKey:` with no value loads as None, not '' (ops #1818), so use `or ''`.
+            config = load_config() or {}
+            cert_key = str(config.get('rtspServerKey') or '').strip()
+            cert_file = str(config.get('rtspServerCert') or '').strip()
             
             if not cert_key or not cert_file:
                 return redirect(f'/?message=Cannot enable RTSP encryption: Certificate paths not configured!&message_type=danger&tab={tab}')
@@ -11783,16 +11898,17 @@ def save_protocols():
                 set_config_line('webrtcAdditionalHosts:', f'webrtcAdditionalHosts: {host_list}')
         
         # Handle SRT passphrases - update the line, insert it if it doesn't exist.
-        # An empty passphrase clears the value but keeps the line.
-        if srt_publish:
-            set_config_line('  srtPublishPassphrase:', f'  srtPublishPassphrase: {srt_publish}', insert_after='  overridePublisher:')
-        else:
-            set_config_line('  srtPublishPassphrase:', '  srtPublishPassphrase:')
-        
-        if srt_read:
-            set_config_line('  srtReadPassphrase:', f'  srtReadPassphrase: {srt_read}', insert_after='  maxReaders:')
-        else:
-            set_config_line('  srtReadPassphrase:', '  srtReadPassphrase:')
+        # An empty passphrase clears the value but keeps the line. Then read the file
+        # back: a passphrase that is not in mediamtx.yml is an error, never "saved"
+        # (ops #1818: boxes whose pathDefaults has no other key lost it without a word).
+        set_path_default('srtPublishPassphrase', srt_publish)
+        set_path_default('srtReadPassphrase', srt_read)
+        not_saved = [label for label, key, typed in (('SRT Publish Passphrase', 'srtPublishPassphrase', srt_publish),
+                                                     ('SRT Read Passphrase', 'srtReadPassphrase', srt_read))
+                     if typed and read_path_default(key) != typed]
+        if not_saved:
+            subprocess.run(['cp', backup_file, CONFIG_FILE], check=True)
+            return redirect(f'/?message={quote(" and ".join(not_saved) + " could not be written to mediamtx.yml, so nothing was changed. Check that mediamtx.yml has a pathDefaults section.")}&message_type=danger&tab={tab}')
         
         # Firewall: open what the saved settings listen on. RTMP is handled as a
         # pair so RTMPS is opened with "optional"/"strict" and closed with "no".
@@ -11843,7 +11959,7 @@ def save_hls():
         hls_segment_max_size = config_value(request.form.get('hlsSegmentMaxSize', '50M'), CFG_SIZE, 'Segment Max Size')
         hls_always_remux = config_value(request.form.get('hlsAlwaysRemux', 'no'), r'yes|no', 'Always Remux')
         hls_muxer_close_after = config_value(request.form.get('hlsMuxerCloseAfter', '60s'), CFG_DURATION, 'Muxer Close After')
-        write_queue_size = config_value(request.form.get('writeQueueSize', '512'), CFG_INT, 'Write Queue Size')
+        write_queue_size = config_write_queue_size(request.form.get('writeQueueSize', '512'))
 
         # MediaMTX hard-requires >=7 segments for Low-Latency HLS. Below that the
         # muxer is created then instantly destroyed ("Low-Latency HLS requires at
@@ -11870,7 +11986,7 @@ def save_hls():
         }
 
         for field_name, value in fields.items():
-            set_config_line(f'{field_name}:', f'{field_name}: {value}', insert_after='hls:')
+            set_config_line(f'{field_name}:', f'{field_name}: {value}', insert_after='hls:', required=True)
 
         demux_enabled = request.form.get('rtspDemuxMpegts') == 'true'
         demux_value = 'true' if demux_enabled else 'false'
@@ -12440,6 +12556,15 @@ def _preflight_remote_target(host, port, protocol, timeout=6):
     finally:
         s.close()
 
+def srt_passphrase_args(passphrase):
+    """ffmpeg arguments that carry an SRT passphrase (ops #1869).
+
+    Never put the passphrase in the srt:// URL. ffmpeg 4.4 to 6.1 (Ubuntu 22.04 and 24.04, Debian 12)
+    do not URL-decode it, so a raw `&` or `#` cuts it short and a quoted one (%26) is sent as typed;
+    only ffmpeg 7.1 (Rocky 9) decodes it. The -passphrase option takes the text as it is, on every
+    version, and no URL rules apply. Put these arguments before the output URL."""
+    return ['-passphrase', passphrase] if passphrase else []
+
 @app.route('/api/test/stream/start/<filename>', methods=['POST'])
 @login_required
 def start_test_stream(filename):
@@ -12466,10 +12591,8 @@ def start_test_stream(filename):
         if config and 'pathDefaults' in config:
             srt_passphrase = config['pathDefaults'].get('srtPublishPassphrase', '') or ''
         
-        # Build SRT URL with passphrase
+        # Build the SRT URL. The passphrase goes in as an ffmpeg option, not in the URL (ops #1869).
         srt_url = 'srt://localhost:8890?streamid=publish:teststream'
-        if srt_passphrase:
-            srt_url += f'&passphrase={srt_passphrase}'
         
         # Start FFmpeg streaming via SRT
         # Use stream copy for minimal CPU usage
@@ -12483,6 +12606,7 @@ def start_test_stream(filename):
             '-c', 'copy',
             '-mpegts_flags', 'system_b',
             '-f', 'mpegts',
+            *srt_passphrase_args(srt_passphrase),
             srt_url
         ]
         
@@ -12713,12 +12837,14 @@ def start_remote_push():
             streamid = (data.get('streamid') or '').strip()
             passphrase = data.get('passphrase') or ''
 
+            # The passphrase goes in as an ffmpeg option, not in the URL (ops #1869). The stream id has to stay
+            # in the URL (ffmpeg's own -streamid option is a different thing). ffmpeg 4.4 to 6.1 send a quoted
+            # %3A as typed and the server refuses the connection, so the colon and slash of `publish:path`
+            # stay as they are; `&`, `#`, `%` and space are still quoted (only ffmpeg 7.1 decodes those).
             srt_url = f'srt://{host}:{port}'
             params = []
             if streamid:
-                params.append('streamid=' + quote(streamid, safe=''))
-            if passphrase:
-                params.append('passphrase=' + quote(passphrase, safe=''))
+                params.append('streamid=' + quote(streamid, safe=':/'))
             if conn_timeout > 0:
                 params.append('timeout=' + str(conn_timeout * 1000000))  # µs; omit = no timeout
             if params:
@@ -12729,6 +12855,7 @@ def start_remote_push():
                 '-c', 'copy',
                 '-mpegts_flags', 'system_b',
                 '-f', 'mpegts',
+                *srt_passphrase_args(passphrase),
                 srt_url,
             ]
             display_target = f'srt://{host}:{port}'
@@ -13128,7 +13255,7 @@ def get_public_access_status():
         print(f"ERROR in get_public_access_status: {e}", flush=True)
         return jsonify({'enabled': False})
 @app.route('/api/public-access/toggle', methods=['POST'])
-@login_required
+@admin_api_required
 def toggle_public_access():
     """Toggle PUBLIC access on/off - uses direct file manipulation (no save_config)"""
     try:
@@ -13206,7 +13333,7 @@ def get_teststream_viewer_status():
         return jsonify({'error': str(e)}), 500
 
 @app.route('/api/teststream-viewer/toggle', methods=['POST'])
-@login_required
+@admin_api_required
 def toggle_teststream_viewer():
     """Toggle teststream viewer on/off"""
     try:
@@ -13311,7 +13438,7 @@ def get_srt_passphrase_status():
         return jsonify({'error': str(e)}), 500
 
 @app.route('/api/srt-passphrase/toggle', methods=['POST'])
-@login_required
+@admin_api_required
 def toggle_srt_passphrase():
     """Toggle SRT passphrase on/off for testing"""
     import time
@@ -13407,7 +13534,7 @@ def get_protocols_status():
         return jsonify({'error': str(e)}), 500
 
 @app.route('/api/protocols/toggle', methods=['POST'])
-@login_required
+@admin_api_required
 def toggle_protocol():
     """Toggle protocol on/off"""
     try:
@@ -13419,7 +13546,7 @@ def toggle_protocol():
             return jsonify({'success': False, 'error': 'Invalid protocol'}), 400
         
         value = 'yes' if enabled else 'no'
-        set_config_line(f'{protocol}:', f'{protocol}: {value}')
+        set_config_line(f'{protocol}:', f'{protocol}: {value}', required=True)
 
         # Turning WebRTC on also pins its signalling to loopback. Installs made
         # before WebRTC was exposed still carry `webrtcAddress: :8889` from the
@@ -13615,7 +13742,7 @@ def _set_path_defaults_keys(text, updates):
 
 
 @app.route('/api/recordings/settings', methods=['POST'])
-@login_required
+@admin_api_required
 def save_recording_settings():
     """Save recording settings to MediaMTX config by editing the file's lines directly
     (never a ruamel round-trip, which would reflow the config and drop its comments)."""
@@ -13626,6 +13753,11 @@ def save_recording_settings():
                                                        'Reload the page and try again.'}), 400
         enabled = data.get('enabled', False)
         retention = data.get('retention', '168h')
+        if not isinstance(retention, str) or not retention.strip():
+            # JSON null (or a number) used to be written as `recordDeleteAfter: None` (ops #1863)
+            return jsonify({'success': False,
+                            'error': 'Recording settings not saved: retention must be a time such as 72h. '
+                                     f'{CONFIG_FILE} was left unchanged.'}), 400
         
         # Ensure retention has a time unit suffix (MediaMTX requires string like "72h" not just number)
         # If retention is just a number (like "0"), add "s" suffix
@@ -13866,7 +13998,7 @@ def convert_mp4(filename):
         return jsonify({'error': str(e)}), 500
 
 @app.route('/api/recordings/delete/<filename>', methods=['POST'])
-@login_required
+@admin_api_required
 def delete_recording(filename):
     """Delete a recording"""
     try:
@@ -14410,7 +14542,7 @@ VENV_PINS = {
     'certifi': '2026.11.20',
     'charset-normalizer': '3.5.3',
     'click': '8.5.1',
-    'idna': '3.20',
+    'idna': '3.21',
     'itsdangerous': '2.2.0',
     'requests': '2.34.2',
     'ruamel.yaml': '0.19.1',
@@ -15934,8 +16066,6 @@ def test_mediamtx_upgrade():
             srt_passphrase = config['pathDefaults'].get('srtPublishPassphrase', '') or ''
         
         srt_url = f'srt://localhost:8890?streamid=publish:{test_path}'
-        if srt_passphrase:
-            srt_url += f'&passphrase={srt_passphrase}'
         
         cmd = [
             'ffmpeg', '-re', '-stream_loop', '0',
@@ -15943,6 +16073,7 @@ def test_mediamtx_upgrade():
             '-map', '0', '-c', 'copy',
             '-mpegts_flags', 'system_b',
             '-f', 'mpegts', '-t', '15',
+            *srt_passphrase_args(srt_passphrase),
             srt_url
         ]
         
@@ -17831,8 +17962,13 @@ def update_simulator_conf_text(text, source_ip, interface):
     if not valid_simulator_interface(interface):
         raise ValueError('Invalid network interface name')
     source_ip = str(ipaddress.ip_address(str(source_ip)))  # ValueError if it is not an IP address
-    text = re.sub(r'^SOURCE_IP=.*', lambda m: f'SOURCE_IP={source_ip}', text, flags=re.MULTILINE)
-    text = re.sub(r'^INTERFACE=.*', lambda m: f'INTERFACE={interface}', text, flags=re.MULTILINE)
+    # A conf with no SOURCE_IP= or INTERFACE= line used to come back unchanged, and the root
+    # script then refused with "Set SOURCE_IP ..." although the console said it had set it
+    # (ops #1863). Add the line when it is missing.
+    for key, value in (('SOURCE_IP', source_ip), ('INTERFACE', interface)):
+        text, n = re.subn(rf'^{key}=.*', lambda m, k=key, v=value: f'{k}={v}', text, flags=re.MULTILINE)
+        if not n:
+            text = text + ('' if not text or text.endswith('\n') else '\n') + f'{key}={value}\n'
     return text
 
 
