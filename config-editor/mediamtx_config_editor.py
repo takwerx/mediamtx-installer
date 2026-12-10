@@ -10704,7 +10704,7 @@ def api_add_webeditor_user():
         return jsonify({'success': False, 'error': password_problem(password)}), 400
     
     if role not in ['admin', 'viewer']:
-        return jsonify({'success': False, 'error': 'Invalid role'}), 400
+        return jsonify({'success': False, 'error': 'Role must be admin or viewer. Nothing was changed.'}), 400
     
     users = load_users()
     
@@ -10746,7 +10746,7 @@ def api_update_webeditor_user():
     role = data.get('role', '')
     
     if role not in ['admin', 'viewer']:
-        return jsonify({'success': False, 'error': 'Invalid role'}), 400
+        return jsonify({'success': False, 'error': 'Role must be admin or viewer. Nothing was changed.'}), 400
     
     users = load_users()
     user = next((u for u in users if u['username'] == username), None)
@@ -10826,7 +10826,7 @@ def api_approve_registration():
     role = data.get('role', 'viewer')
     
     if role not in ['admin', 'viewer']:
-        return jsonify({'success': False, 'error': 'Invalid role'}), 400
+        return jsonify({'success': False, 'error': 'Role must be admin or viewer. Nothing was changed.'}), 400
     
     pending = load_pending_registrations()
     reg = next((p for p in pending if p['username'] == username), None)

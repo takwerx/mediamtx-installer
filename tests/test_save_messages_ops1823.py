@@ -319,6 +319,22 @@ class WebUsers(ConsoleCase):
         self.assertEqual(r.status_code, 400)
         self.assertEqual(r.get_json()['error'], 'Email required')
 
+    def test_a_role_that_is_not_allowed_says_which_roles_are(self):
+        # ops #1823 box run: "Invalid role" told the person nothing, and an edit with no role at all said it too
+        bodies = [
+            ('/api/webeditor/users/add', {'username': 'u', 'password': 'a-good-one-123', 'email': 'a@b.c', 'role': 'god'}),
+            ('/api/webeditor/users/update', {'username': 'admin', 'email': 'a@b.c', 'role': 'god'}),
+            ('/api/webeditor/users/update', {}),
+            ('/api/webeditor/registrations/approve', {'username': 'x', 'role': 'god'}),
+        ]
+        for url, body in bodies:
+            with self.subTest(url=url, body=body):
+                r = self.client.post(url, json=body)
+                self.assertEqual(r.status_code, 400)
+                err = r.get_json()['error']
+                self.assertIn('admin or viewer', err)
+                self.assertIn('Nothing was changed', err)
+
     def test_delete_of_a_user_that_is_not_there_says_so(self):
         r = self.client.post('/api/webeditor/users/delete', json={'username': 'nobody'})
         self.assertEqual(r.status_code, 404)
