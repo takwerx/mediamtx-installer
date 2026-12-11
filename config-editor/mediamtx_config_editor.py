@@ -14031,6 +14031,7 @@ def download_recording(filename):
 @login_required
 def convert_mp4(filename):
     """Convert .ts recording to MP4 on-the-fly and serve for download"""
+    temp_mp4 = None
     try:
         # Find the .ts file
         ts_filepath = None
@@ -14042,13 +14043,19 @@ def convert_mp4(filename):
         if not ts_filepath:
             return jsonify({'error': 'File not found'}), 404
         
-        # Create temp MP4 file
+        # Create temp MP4 file. The name must be new for every request: a name built from
+        # the clock to the second repeated when two requests for one recording came in the
+        # same second, and ffmpeg then refused to overwrite the first request's file (ops #2098).
         mp4_filename = filename.replace('.ts', '.mp4')
-        temp_mp4 = os.path.join('/tmp', f'convert_{datetime.now().strftime("%Y%m%d_%H%M%S")}_{mp4_filename}')
+        import tempfile
+        fd, temp_mp4 = tempfile.mkstemp(prefix='convert_', suffix='.mp4')
+        os.close(fd)
         
         # Convert using FFmpeg (fast copy, just remux container)
+        # -y: the file above is empty and ours alone, so ffmpeg may write into it.
         result = subprocess.run([
             'ffmpeg',
+            '-y',
             '-i', ts_filepath,
             '-c', 'copy',  # Stream copy - no re-encoding (fast!)
             '-f', 'mp4',
@@ -14061,27 +14068,23 @@ def convert_mp4(filename):
                 os.remove(temp_mp4)
             return jsonify({'error': 'Conversion failed', 'details': result.stderr.decode()}), 500
         
-        # Send file and schedule deletion
-        def remove_file(path):
-            try:
-                os.remove(path)
-            except:
-                pass
-        
-        response = send_file(temp_mp4, as_attachment=True, download_name=mp4_filename)
-        
-        # Delete temp file after response is sent
-        @response.call_on_close
-        def cleanup():
-            remove_file(temp_mp4)
-        
-        return response
+        # Open the file, then remove its name at once: the open handle keeps the data for this
+        # download and the disk space is freed when the response closes. This does not depend on
+        # an on-close callback, and nothing is left in /tmp if the response is cut off (ops #2098).
+        mp4_file = open(temp_mp4, 'rb')
+        try:
+            os.remove(temp_mp4)
+        except OSError:
+            pass
+        return send_file(mp4_file, mimetype='video/mp4', as_attachment=True, download_name=mp4_filename)
         
     except subprocess.TimeoutExpired:
-        if os.path.exists(temp_mp4):
+        if temp_mp4 and os.path.exists(temp_mp4):
             os.remove(temp_mp4)
         return jsonify({'error': 'Conversion timed out (file too large)'}), 500
     except Exception as e:
+        if temp_mp4 and os.path.exists(temp_mp4):
+            os.remove(temp_mp4)
         return jsonify({'error': str(e)}), 500
 
 @app.route('/api/recordings/delete/<filename>', methods=['POST'])
@@ -14089,16 +14092,17 @@ def convert_mp4(filename):
 def delete_recording(filename):
     """Delete a recording"""
     try:
-        # Search for file in recordings directory
-        for root, dirs, files in os.walk(RECORDINGS_DIR):
-            if filename in files:
-                filepath = os.path.join(root, filename)
-                os.remove(filepath)
-                return jsonify({'success': True})
-        
+        # Search for file in recordings directory (the path is built from the listed name)
+        filepath = find_recording(filename)
+        if filepath:
+            os.remove(filepath)
+            return jsonify({'success': True})
+
         return jsonify({'success': False, 'error': 'File not found'}), 404
     except Exception as e:
-        return jsonify({'success': False, 'error': str(e)}), 500
+        # The detail goes to the service log only; the page gets a plain message (ops #2093)
+        print(f"ERROR: delete recording failed: {type(e).__name__}: {e}", flush=True)
+        return jsonify({'success': False, 'error': 'Could not delete the recording. See the editor log.'}), 500
 
 # A playback session id is the uuid4 text play_recording makes; the files of a session are the
 # playlist and the segments ffmpeg writes next to it (index.m3u8, index0.ts, index1.ts, ...).
@@ -14111,10 +14115,14 @@ def hls_session_file_ok(name):
     return ext in ('.m3u8', '.ts') and 0 < len(stem) <= 64 and HLS_SESSION_STEM_RE.fullmatch(stem) is not None
 
 def find_recording(filename):
-    """Full path of the recording with this exact file name under RECORDINGS_DIR, or None."""
+    """Full path of the recording with this exact file name under RECORDINGS_DIR, or None.
+
+    The path is built from the name in the folder listing, not from the request value, so what
+    the callers write into a page or pass to ffmpeg is always a name that is really on disk."""
     for root, dirs, files in os.walk(RECORDINGS_DIR):
-        if filename in files:
-            return os.path.join(root, filename)
+        for entry in files:
+            if entry == filename:
+                return os.path.join(root, entry)
     return None
 
 def js_string(value):
@@ -14128,18 +14136,21 @@ def js_string(value):
 def play_recording(filename):
     """Serve HLS.js player with on-the-fly HLS generation"""
     try:
-        # Only a recording that is on disk gets a player page
-        if not find_recording(filename):
+        # Only a recording that is on disk gets a player page, and the page uses the name from
+        # the folder listing, never the request value (ops #2093)
+        source_path = find_recording(filename)
+        if not source_path:
             return "Recording not found", 404
-        
+        name_on_disk = os.path.basename(source_path)
+
         # Generate unique session ID for temp files
         import uuid
         from html import escape as html_escape
         session_id = str(uuid.uuid4())
-        
+
         # Build HLS stream URL (the name is URL-quoted, then written as a JS string)
-        hls_url = f"/api/recordings/hls/{session_id}/{quote(filename, safe='')}/index.m3u8"
-        page_title = html_escape(filename, quote=True)
+        hls_url = f"/api/recordings/hls/{session_id}/{quote(name_on_disk, safe='')}/index.m3u8"
+        page_title = html_escape(name_on_disk, quote=True)
         video_src_js = js_string(hls_url)
         
         # Serve HLS.js player (same as live streams!)
@@ -14198,9 +14209,10 @@ def play_recording(filename):
 </body>
 </html>
 '''
-        return player_html
+        return Response(player_html, mimetype='text/html')
     except Exception as e:
-        return f"Error loading player: {str(e)}", 500
+        print(f"ERROR: recording player page failed: {type(e).__name__}: {e}", flush=True)
+        return Response("Error loading player. See the editor log.", status=500, mimetype='text/plain')
 
 @app.route('/api/recordings/hls/<session_id>/<filename>/<path:hls_file>')
 @login_required
