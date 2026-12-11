@@ -239,12 +239,16 @@ class PlaybackFiles(PlaybackCase):
         self.assertEqual(os.stat(self.session_folder(session_id)).st_mode & 0o077, 0)
 
     def test_signed_out_goes_to_the_login_page(self):
+        # A browser opening the player page asks for text/html and is sent to the login page.
+        # The video player's playlist request is not a page: since ops #1823 every /api/ call
+        # from the page's scripts gets a JSON 401 ("sign in again") instead of the login HTML.
         c = self.client(None)
-        for url in ('/api/recordings/play/clip1.ts', f'/api/recordings/hls/{uuid.uuid4()}/clip1.ts/index.m3u8'):
-            with self.subTest(url=url):
-                r = c.get(url)
-                self.assertEqual(r.status_code, 302)
-                self.assertIn('/login', r.headers['Location'])
+        r = c.get('/api/recordings/play/clip1.ts', headers={'Accept': 'text/html'})
+        self.assertEqual(r.status_code, 302)
+        self.assertIn('/login', r.headers['Location'])
+        r = c.get(f'/api/recordings/hls/{uuid.uuid4()}/clip1.ts/index.m3u8')
+        self.assertEqual(r.status_code, 401)
+        self.assertFalse(r.get_json()['success'])
         self.assertEqual(self.ffmpeg, [])
 
 
