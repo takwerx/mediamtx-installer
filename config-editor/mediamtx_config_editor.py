@@ -11973,18 +11973,33 @@ def save_protocols():
 def save_hls():
     tab = clean_tab(request.form.get('current_tab'), 'hls')
     try:
+        # The page posts every HLS field. A post with none of them is not this form: refuse it
+        # instead of writing the built-in defaults over the box's values (ops #2060).
+        hls_form_fields = ('hlsVariant', 'hlsSegmentCount', 'hlsSegmentDuration', 'hlsPartDuration',
+                           'hlsSegmentMaxSize', 'hlsAlwaysRemux', 'hlsMuxerCloseAfter', 'writeQueueSize')
+        if not any(name in request.form for name in hls_form_fields):
+            return redirect(f'/?message=No HLS settings were received, so nothing was changed&message_type=danger&tab={tab}')
+
         backup_file = os.path.join(BACKUP_DIR, f'mediamtx.yml.{datetime.now().strftime("%Y%m%d_%H%M%S")}')
         subprocess.run(['cp', CONFIG_FILE, backup_file], check=True)
 
+        def hls_value(name, default):
+            """The posted value; when the field was not posted at all, what the box has now
+            (the built-in default only when the line is not in mediamtx.yml either)."""
+            if name in request.form:
+                return request.form.get(name)
+            current = str(read_yaml_field(name, default)).split(' #', 1)[0].strip()
+            return current or default
+
         # Every value is checked here, before anything is written to mediamtx.yml.
-        hls_variant = config_value(request.form.get('hlsVariant', 'mpegts'), r'mpegts|fmp4|lowLatency', 'HLS Variant')
-        hls_segment_count = config_value(request.form.get('hlsSegmentCount', '7'), CFG_INT, 'Segment Count')
-        hls_segment_duration = config_value(request.form.get('hlsSegmentDuration', '1s'), CFG_DURATION, 'Segment Duration')
-        hls_part_duration = config_value(request.form.get('hlsPartDuration', '200ms'), CFG_DURATION, 'Part Duration')
-        hls_segment_max_size = config_value(request.form.get('hlsSegmentMaxSize', '50M'), CFG_SIZE, 'Segment Max Size')
-        hls_always_remux = config_value(request.form.get('hlsAlwaysRemux', 'no'), r'yes|no', 'Always Remux')
-        hls_muxer_close_after = config_value(request.form.get('hlsMuxerCloseAfter', '60s'), CFG_DURATION, 'Muxer Close After')
-        write_queue_size = config_write_queue_size(request.form.get('writeQueueSize', '512'))
+        hls_variant = config_value(hls_value('hlsVariant', 'mpegts'), r'mpegts|fmp4|lowLatency', 'HLS Variant')
+        hls_segment_count = config_value(hls_value('hlsSegmentCount', '7'), CFG_INT, 'Segment Count')
+        hls_segment_duration = config_value(hls_value('hlsSegmentDuration', '1s'), CFG_DURATION, 'Segment Duration')
+        hls_part_duration = config_value(hls_value('hlsPartDuration', '200ms'), CFG_DURATION, 'Part Duration')
+        hls_segment_max_size = config_value(hls_value('hlsSegmentMaxSize', '50M'), CFG_SIZE, 'Segment Max Size')
+        hls_always_remux = config_value(hls_value('hlsAlwaysRemux', 'no'), r'yes|no', 'Always Remux')
+        hls_muxer_close_after = config_value(hls_value('hlsMuxerCloseAfter', '60s'), CFG_DURATION, 'Muxer Close After')
+        write_queue_size = config_write_queue_size(hls_value('writeQueueSize', '512'))
 
         # MediaMTX hard-requires >=7 segments for Low-Latency HLS. Below that the
         # muxer is created then instantly destroyed ("Low-Latency HLS requires at
@@ -12081,6 +12096,17 @@ def mediamtx_122_config_warnings(config):
     return warnings
 
 
+def yaml_content_problem(parsed):
+    """Why `parsed` (what yaml.load gave for the Advanced tab's text) cannot be a MediaMTX
+    config, or None when it can. Nothing at all (empty box, spaces, comments only) or something
+    that is not a map of settings (a word, a number, a list) would leave mediamtx.yml unusable
+    and MediaMTX unable to start (ops #2060)."""
+    if parsed is None:
+        return 'The YAML box is empty'
+    if not isinstance(parsed, dict):
+        return 'The YAML must be settings written as key: value lines'
+    return None
+
 @app.route('/save_yaml', methods=['POST'])
 @admin_required
 def save_yaml():
@@ -12091,9 +12117,13 @@ def save_yaml():
         return redirect(f'/?message={quote("Nothing was saved: the page sent no YAML text. Reload the page and try again.")}&message_type=danger&tab={tab}')
 
     try:
-        # Validate YAML
+        # Validate YAML. An empty box is not a config: refuse it before anything is written
+        # (ops #2060: it used to write a 0-byte mediamtx.yml and say "saved successfully").
         from io import StringIO
-        parsed = yaml.load(StringIO(yaml_content))
+        parsed = yaml.load(StringIO(yaml_content or ''))
+        problem = yaml_content_problem(parsed)
+        if problem:
+            return redirect(f'/?message={quote(problem + ". Nothing was saved, mediamtx.yml is unchanged")}&message_type=danger&tab={tab}')
     except Exception as e:
         return redirect(f'/?message={quote("Invalid YAML syntax: " + str(e)[:300] + " Nothing was saved. Fix the line named above and press Save again.")}&message_type=danger&tab={tab}')
 
@@ -12129,7 +12159,10 @@ def validate_yaml():
 
     try:
         from io import StringIO
-        parsed = yaml.load(StringIO(yaml_content))
+        parsed = yaml.load(StringIO(yaml_content or ''))
+        problem = yaml_content_problem(parsed)
+        if problem:
+            return redirect(f'/?message={quote(problem)}&message_type=danger&tab=advanced')
         warnings = mediamtx_122_config_warnings(parsed)
         if warnings:
             text = 'YAML syntax is valid, but ' + ' '.join(warnings)
@@ -13569,13 +13602,19 @@ def get_protocols_status():
 def toggle_protocol():
     """Toggle protocol on/off"""
     try:
-        data = request.get_json(silent=True) or {}
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return jsonify({'success': False, 'error': 'Expected a JSON body with protocol and enabled'}), 400
         protocol = data.get('protocol', '')
-        enabled = data.get('enabled', False)
-        
+        enabled = data.get('enabled')
+
         if protocol not in ['rtsp', 'rtmp', 'hls', 'webrtc', 'srt']:
             return jsonify({'success': False, 'error': 'Invalid protocol'}), 400
-        
+        # Only true or false switches a protocol. A missing, null or text value used to count
+        # as off (or on, for "no"), so a bad post could switch a protocol off (ops #2060).
+        if not isinstance(enabled, bool):
+            return jsonify({'success': False, 'error': 'enabled must be true or false'}), 400
+
         value = 'yes' if enabled else 'no'
         set_config_line(f'{protocol}:', f'{protocol}: {value}', required=True)
 

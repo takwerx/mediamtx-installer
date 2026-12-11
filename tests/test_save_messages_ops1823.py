@@ -487,7 +487,7 @@ class FormSavesTellTheTruth(ConsoleCase):
                 msg, kind = flash(self.client.post('/save_yaml', data={'yaml_content': text}))
                 self.assertEqual(kind, 'danger')
                 self.assertIn('Nothing was saved', msg)
-                self.assertIn('no settings', msg)
+                self.assertIn('mediamtx.yml is unchanged', msg)
                 self.assertEqual(self.config(), before)
 
     def test_yaml_with_no_text_sent_is_a_message_not_a_crash(self):
@@ -499,7 +499,7 @@ class FormSavesTellTheTruth(ConsoleCase):
         boom = RuntimeError('disk said: a&b #1 100% done\nline two /secret/path')
         for route, form, patch_name in (
                 ('/save_basic', {'logLevel': 'info', 'readTimeout': '10s', 'writeTimeout': '10s'}, 'set_config_line'),
-                ('/save_hls', {}, 'set_config_line'),
+                ('/save_hls', {'hlsVariant': 'mpegts'}, 'set_config_line'),
         ):
             with self.subTest(route=route):
                 with mock.patch.object(self.mod, patch_name, side_effect=boom):
@@ -594,7 +594,7 @@ class SavedButMediaMTXDidNotRestart(ConsoleCase):
         self.assertIn('did not restart', body['warning'])
 
     def test_hls_form_says_saved_but_did_not_restart_in_a_warning_banner(self):
-        msg, kind = flash(self.client.post('/save_hls', data={}))
+        msg, kind = flash(self.client.post('/save_hls', data={'hlsVariant': 'mpegts'}))
         self.assertEqual(kind, 'warning')
         self.assertTrue(msg.startswith('HLS settings saved to mediamtx.yml, but MediaMTX did not restart'), msg)
         self.assertIn('Service Control', msg)

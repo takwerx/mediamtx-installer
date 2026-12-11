@@ -465,12 +465,12 @@ class HlsEveryField(MatrixCase):
         self.assertEqual(value_of(self.cfg(), 'rtspDemuxMpegts', '  '), 'true')
         self.assert_file_ok()
 
-    def test_a_form_with_no_fields_saves_the_defaults(self):
-        self.assert_saved(self.post('/save_hls'), 'HLS settings saved')
-        text = self.cfg()
-        self.assertEqual([value_of(text, k) for k, _ in HLS_KEYS],
-                         ['mpegts', '7', '1s', '200ms', '50M', 'no', '60s', '512'])
-        self.assertEqual(value_of(text, 'rtspDemuxMpegts', '  '), 'false')
+    def test_a_form_with_no_fields_is_refused_and_changes_nothing(self):
+        # Was "saves the defaults": that wrote defaults over the box's values (ops #2060).
+        before = self.cfg()
+        message, kind = flash(self.post('/save_hls'))
+        self.assertEqual(kind, 'danger', message)
+        self.assertEqual(self.cfg(), before)
 
     def test_an_empty_field_is_refused_with_its_name_and_nothing_is_written(self):
         names = {'hlsVariant': 'HLS Variant', 'hlsSegmentCount': 'Segment Count', 'hlsSegmentDuration': 'Segment Duration',
