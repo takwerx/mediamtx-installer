@@ -3026,7 +3026,7 @@ HTML_TEMPLATE = '''
                             <p class="help-text" style="margin: 8px 0 0 0;">Sub-second browser viewing. Video only &mdash; audio and KLV are not carried over WebRTC, so ATAK and CoT keep using RTSP/SRT.</p>
                         </div>
                     </div>
-                    <p class="help-text" style="margin-top: 15px;">Opens 8889/tcp (signalling) and 8189/udp (media). On a cloud box behind NAT, also set <strong>webrtcAdditionalHosts</strong> to the public IP in Advanced YAML, or viewers will be handed the private address and fail to connect.</p>
+                    <p class="help-text" style="margin-top: 15px;">WebRTC opens 8189/udp (media), and 8189/tcp too when WebRTC over TCP is on (WebRTC Settings below). Signalling goes through this console, so 8889 stays closed. On a cloud box behind NAT, also set <strong>Additional Hosts</strong> under WebRTC Settings to the public IP, or viewers will be handed the private address and fail to connect.</p>
                 </div>
                 
                 <form method="POST" action="/save_protocols">
@@ -3264,7 +3264,7 @@ HTML_TEMPLATE = '''
                         <div class="form-group">
                             <label>WebRTC Port</label>
                             <input type="number" name="webrtcAddress" value="{{ (config.get('webrtcAddress') or ':8889').split(':')[1] if ':' in (config.get('webrtcAddress') or ':8889') else '8889' }}" placeholder="8889">
-                            <p class="help-text">HTTP port for signalling (WHEP). Media flows over UDP 8189.</p>
+                            <p class="help-text">HTTP port for signalling (WHEP). Media flows over UDP 8189 (and TCP 8189 when WebRTC over TCP is on).</p>
                         </div>
 
                         <div class="form-group">
@@ -3283,6 +3283,17 @@ HTML_TEMPLATE = '''
                         <label>Additional Hosts (public IP / hostname)</label>
                         <input type="text" name="webrtcAdditionalHosts" value="{{ config.get('webrtcAdditionalHosts', []) | join(', ') if config.get('webrtcAdditionalHosts') else '' }}" placeholder="e.g. 203.0.113.10, stream.example.com">
                         <p class="help-text">Comma-separated. <strong>Required on cloud boxes behind NAT (AWS, Azure, GCP).</strong> Without it ICE advertises the machine's private address and every external viewer fails to connect. Leave blank on a box with a directly-attached public IP.</p>
+                    </div>
+
+                    <div class="form-group">
+                        <input type="hidden" name="webrtcLocalTCP" value="no">
+                        <label style="display: flex; align-items: center; gap: 10px; cursor: pointer;">
+                            <input type="checkbox" name="webrtcLocalTCP" value="yes" {% if config.get('webrtcLocalTCPAddress') %}checked{% endif %} style="width: 20px; height: 20px;">
+                            Also allow WebRTC over TCP (port 8189)
+                        </label>
+                        <p class="help-text" style="margin-top: 8px;">Turn this on when a gateway or network between the viewers and this server blocks UDP (for example an Azure Application Gateway or a strict company firewall). Without UDP, WebRTC cannot connect and the player falls back to HLS. When on, MediaMTX also takes WebRTC media on TCP port 8189, and that port is opened in this server's firewall while WebRTC is on.</p>
+                        <p class="help-text">UDP is still better on lossy links such as Starlink or a weak cell signal: TCP must resend lost packets, so the video can freeze and fall behind. Leave this off unless UDP is blocked.</p>
+                        <p class="help-text">Additional Hosts above must be the public address where TCP port 8189 is reachable. Also allow 8189/tcp in your cloud firewall or security group, and on the gateway.</p>
                     </div>
 
                     {% if config.get('webrtcServerCert') and config.get('webrtcServerCert', '').strip() %}
@@ -11825,6 +11836,11 @@ def save_protocols():
         webrtc_port = request.form.get('webrtcAddress')
         webrtc_encryption = request.form.get('webrtcEncryption')
         webrtc_hosts = request.form.get('webrtcAdditionalHosts', '').strip()
+        # The page posts a hidden "no" and, when the box is ticked, "yes". A post with neither is
+        # not this form: leave the line and the firewall alone (ops #2060).
+        webrtc_tcp_choice = request.form.getlist('webrtcLocalTCP')
+        webrtc_tcp_on = ('yes' in webrtc_tcp_choice) if webrtc_tcp_choice else None
+        webrtc_tcp_was = webrtc_tcp_port()
 
         # Check every value before anything is written: these end up in mediamtx.yml.
         for label, raw in (('RTSP port', rtsp_port), ('RTSPS port', rtsps_port), ('RTMP port', rtmp_port),
@@ -11870,6 +11886,18 @@ def save_protocols():
             if not cert:
                 return redirect(f'/?message=Cannot enable WebRTC encryption: no TLS certificate is configured on this server. Run the Caddy installer first.&message_type=danger&tab={tab}')
             webrtc_cert_adopted = (cert, key)
+
+        # WebRTC over TCP: refuse what would stop MediaMTX from starting, before anything is written.
+        if webrtc_tcp_on and not webrtc_tcp_was:
+            installed_mtx = mtx_binary_version()
+            if installed_mtx is not None and installed_mtx < WEBRTC_TCP_MIN_VERSION:
+                text = ('WebRTC over TCP needs MediaMTX v1.3.0 or newer, and this server runs v'
+                        + '.'.join(map(str, installed_mtx)) + '. Update MediaMTX first. Nothing was changed.')
+                return redirect(f'/?message={quote(text)}&message_type=danger&tab={tab}')
+            if tcp_port_in_use(WEBRTC_TCP_PORT):
+                text = (f'Port {WEBRTC_TCP_PORT}/tcp is already used by another program on this server, so WebRTC '
+                        'over TCP was not turned on. Nothing was changed.')
+                return redirect(f'/?message={quote(text)}&message_type=danger&tab={tab}')
 
         # Validate SRT passphrases
         if srt_publish and (len(srt_publish) < 10 or len(srt_publish) > 79):
@@ -11921,7 +11949,18 @@ def save_protocols():
                 set_config_line('webrtcAdditionalHosts:', f'webrtcAdditionalHosts: {host_list}', insert_after='webrtcAddress:')
             else:
                 set_config_line('webrtcAdditionalHosts:', f'webrtcAdditionalHosts: {host_list}')
-        
+        # WebRTC over TCP (ops #2117). On: listen on TCP 8189 as well as UDP 8189, for networks that
+        # pass no UDP. A value already in the file (one written by hand) is kept. Off: upstream's
+        # default, '' (no TCP listener); a file without the line is already off.
+        if webrtc_tcp_on and not webrtc_tcp_was:
+            set_config_line('webrtcLocalTCPAddress:', f'webrtcLocalTCPAddress: :{WEBRTC_TCP_PORT}',
+                            insert_after='webrtcLocalUDPAddress:', required=True)
+        elif webrtc_tcp_on is False and webrtc_tcp_was:
+            set_config_line('webrtcLocalTCPAddress:', "webrtcLocalTCPAddress: ''")
+        if webrtc_tcp_on is not None and bool(webrtc_tcp_port()) != webrtc_tcp_on:
+            subprocess.run(['cp', backup_file, CONFIG_FILE], check=True)
+            return redirect(f'/?message={quote("WebRTC over TCP could not be written to mediamtx.yml, so nothing was changed. Check the webrtcLocalTCPAddress line in Advanced YAML.")}&message_type=danger&tab={tab}')
+
         # Handle SRT passphrases - update the line, insert it if it doesn't exist.
         # An empty passphrase clears the value but keeps the line. Then read the file
         # back: a passphrase that is not in mediamtx.yml is an error, never "saved"
@@ -11953,6 +11992,14 @@ def save_protocols():
             fw_changes.append(('allow', hls_port, 'tcp'))
         if srt_port:
             fw_changes.append(('allow', srt_port, 'udp'))
+        # WebRTC over TCP: only while WebRTC is on (the WebRTC switch opens and closes it with 8189/udp
+        # otherwise), and closed only when this save turns the option off. An unticked save never
+        # touches 8189/tcp: on infra-TAK, CloudTAK's own media server may need it open.
+        if webrtc_tcp_on is not None and read_yaml_flag('webrtc'):
+            if webrtc_tcp_on:
+                fw_changes.append(('allow', webrtc_tcp_port(), 'tcp'))
+            elif webrtc_tcp_was:
+                fw_changes.append(('delete', webrtc_tcp_was, 'tcp'))
         fw_warning = firewall_warning(fw_apply(fw_changes))
 
         # Restart MediaMTX
@@ -13677,6 +13724,9 @@ def toggle_protocol():
         else:
             fw_changes = [('allow' if enabled else 'delete', port, proto)
                           for port, proto in protocol_ports.get(protocol, [])]
+            # WebRTC over TCP (ops #2117): its TCP port follows the switch, but only when the option is on.
+            if protocol == 'webrtc' and webrtc_tcp_port():
+                fw_changes.append(('allow' if enabled else 'delete', webrtc_tcp_port(), 'tcp'))
         fw_warning = firewall_warning(fw_apply(fw_changes))
 
         restart_warning = mtx_restart_warning()
@@ -15158,6 +15208,8 @@ KNOWN_PORTS = {
     '1935/tcp': ('RTMP', False),
     '8000/udp': ('RTP', False),
     '8001/udp': ('RTCP', False),
+    '8189/udp': ('WebRTC media', False),
+    '8189/tcp': ('WebRTC media over TCP', False),
 }
 KNOWN_PORTS[f"{LISTEN['port']}/tcp"] = ('Web Editor', True)   # WEB_PORT of the settings file (ops #1501)
 
@@ -17332,6 +17384,43 @@ def _listen_port(field, default):
     value = str(read_yaml_field(field, '') or '')
     port = value.rsplit(':', 1)[-1].strip()
     return port if port.isdigit() else default
+
+
+WEBRTC_TCP_PORT = '8189'               # same number as the UDP listener; TCP and UDP do not clash
+WEBRTC_TCP_MIN_VERSION = (1, 3, 0)     # upstream mediamtx.yml first has webrtcLocalTCPAddress at v1.3.0
+
+
+def webrtc_tcp_port():
+    """Port of MediaMTX's WebRTC TCP listener (`webrtcLocalTCPAddress`), or '' when it is off.
+
+    Upstream's default is `''` (off); our Ubuntu template writes `''` and Rocky's upstream copy `""`.
+    A value the operator wrote by hand (another port) is kept and reported as it is."""
+    value = str(read_yaml_field('webrtcLocalTCPAddress', '') or '').split(' #', 1)[0].strip().strip('\'"')
+    port = value.rsplit(':', 1)[-1].strip() if value else ''
+    return port if port.isdigit() else ''
+
+
+def tcp_port_in_use(port):
+    """True when another program on this server already listens on TCP `port`.
+
+    Turning WebRTC over TCP on while something else holds the port (on infra-TAK, CloudTAK's own
+    media server publishes 8189/tcp) would stop MediaMTX from starting, and every stream with it."""
+    import errno
+    for family, host in ((socket.AF_INET, ''), (socket.AF_INET6, '::')):   # '' = every IPv4 address
+        try:
+            s = socket.socket(family, socket.SOCK_STREAM)
+        except OSError:
+            continue
+        try:
+            if family == socket.AF_INET6:
+                s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+            s.bind((host, int(port)))
+        except OSError as e:
+            if e.errno == errno.EADDRINUSE:
+                return True
+        finally:
+            s.close()
+    return False
 
 
 def rtmp_firewall_changes(enabled, encryption, rtmp_port=None, rtmps_port=None):
