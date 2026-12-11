@@ -13871,9 +13871,8 @@ def convert_mp4(filename):
             return jsonify({'error': 'Conversion failed', 'details': result.stderr.decode()}), 500
         
         # Open the file, then remove its name at once: the open handle keeps the data for this
-        # download and the disk space is freed when the response closes. A callback that removed
-        # the file after the response never ran (send_file's response skips on-close callbacks), so
-        # every download left a full-size MP4 in /tmp (ops #2098).
+        # download and the disk space is freed when the response closes. This does not depend on
+        # an on-close callback, and nothing is left in /tmp if the response is cut off (ops #2098).
         mp4_file = open(temp_mp4, 'rb')
         try:
             os.remove(temp_mp4)

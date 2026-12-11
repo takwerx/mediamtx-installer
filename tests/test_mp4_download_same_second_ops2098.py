@@ -6,9 +6,10 @@ A double click on MP4, or two users taking the same recording at once, hit the f
 ffmpeg stopped with "already exists. Overwrite? [y/N] Not overwriting - exiting" and the user got
 HTTP 500 "Conversion failed" (4 downloads with no pause on a home box: 200, 500, 200, 500).
 
-Second bug found while writing it: the cleanup that should remove the temp file after the response never
-ran (send_file's response skips on-close callbacks, checked with the real werkzeug server), so every MP4
-download left a full-size copy in /tmp. The tests check that no temp file stays on disk.
+The old cleanup ran in a callback after the response was sent. On the Ubuntu 22.04 box it did remove the
+file (0 files left after 4 sequential downloads), so a leak on every download is NOT proven on a real
+server. The fix does not depend on that callback: it removes the file name as soon as ffmpeg is done.
+The tests check that no temp file stays on disk.
 
 Two tests: one with a stand-in ffmpeg that refuses to overwrite a file exactly as the real one does
 (always runs), and one with the real ffmpeg when the machine has it.
