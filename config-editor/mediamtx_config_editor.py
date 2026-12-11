@@ -13850,6 +13850,7 @@ def download_recording(filename):
 @login_required
 def convert_mp4(filename):
     """Convert .ts recording to MP4 on-the-fly and serve for download"""
+    temp_mp4 = None
     try:
         # Find the .ts file
         ts_filepath = None
@@ -13861,13 +13862,19 @@ def convert_mp4(filename):
         if not ts_filepath:
             return jsonify({'error': 'File not found'}), 404
         
-        # Create temp MP4 file
+        # Create temp MP4 file. The name must be new for every request: a name built from
+        # the clock to the second repeated when two requests for one recording came in the
+        # same second, and ffmpeg then refused to overwrite the first request's file (ops #2098).
         mp4_filename = filename.replace('.ts', '.mp4')
-        temp_mp4 = os.path.join('/tmp', f'convert_{datetime.now().strftime("%Y%m%d_%H%M%S")}_{mp4_filename}')
+        import tempfile
+        fd, temp_mp4 = tempfile.mkstemp(prefix='convert_', suffix='.mp4')
+        os.close(fd)
         
         # Convert using FFmpeg (fast copy, just remux container)
+        # -y: the file above is empty and ours alone, so ffmpeg may write into it.
         result = subprocess.run([
             'ffmpeg',
+            '-y',
             '-i', ts_filepath,
             '-c', 'copy',  # Stream copy - no re-encoding (fast!)
             '-f', 'mp4',
@@ -13880,27 +13887,23 @@ def convert_mp4(filename):
                 os.remove(temp_mp4)
             return jsonify({'error': 'Conversion failed', 'details': result.stderr.decode()}), 500
         
-        # Send file and schedule deletion
-        def remove_file(path):
-            try:
-                os.remove(path)
-            except:
-                pass
-        
-        response = send_file(temp_mp4, as_attachment=True, download_name=mp4_filename)
-        
-        # Delete temp file after response is sent
-        @response.call_on_close
-        def cleanup():
-            remove_file(temp_mp4)
-        
-        return response
+        # Open the file, then remove its name at once: the open handle keeps the data for this
+        # download and the disk space is freed when the response closes. This does not depend on
+        # an on-close callback, and nothing is left in /tmp if the response is cut off (ops #2098).
+        mp4_file = open(temp_mp4, 'rb')
+        try:
+            os.remove(temp_mp4)
+        except OSError:
+            pass
+        return send_file(mp4_file, mimetype='video/mp4', as_attachment=True, download_name=mp4_filename)
         
     except subprocess.TimeoutExpired:
-        if os.path.exists(temp_mp4):
+        if temp_mp4 and os.path.exists(temp_mp4):
             os.remove(temp_mp4)
         return jsonify({'error': 'Conversion timed out (file too large)'}), 500
     except Exception as e:
+        if temp_mp4 and os.path.exists(temp_mp4):
+            os.remove(temp_mp4)
         return jsonify({'error': str(e)}), 500
 
 @app.route('/api/recordings/delete/<filename>', methods=['POST'])
