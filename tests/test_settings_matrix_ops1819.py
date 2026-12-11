@@ -382,7 +382,10 @@ class ProtocolsEveryField(MatrixCase):
     def test_a_save_that_fails_after_the_check_tells_the_user_not_python(self):
         self.mod.mtx_restart_checked = mock.Mock(side_effect=RuntimeError('unit is masked'))
         message, kind = flash(self.post('/save_protocols', rtspAddress='8555'))
-        self.assertEqual(kind, 'danger')
+        # ops #1823: the file is written and only the restart failed, so the answer is the yellow
+        # "saved, but MediaMTX did not restart", never "not saved".
+        self.assertEqual(kind, 'warning')
+        self.assertIn('did not restart', message)
         self.assertNotIn('NoneType', message)
 
 

@@ -50,7 +50,7 @@ class SaveYamlEmpty(MatrixCase):
         text = BASE.replace('logLevel: info', 'logLevel: debug')
         message, kind = flash(self.client.post('/save_yaml', data={'yaml_content': text}))
         self.assertEqual(kind, 'success', message)
-        self.assertIn('YAML saved successfully', message)
+        self.assertIn('YAML saved', message)
         self.assertEqual(value_of(self.cfg(), 'logLevel'), 'debug')
 
     def test_validate_does_not_call_an_empty_box_valid(self):

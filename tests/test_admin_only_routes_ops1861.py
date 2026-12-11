@@ -5,7 +5,7 @@ Before: /api/recordings/settings (POST), /api/recordings/delete/<file>, /api/pro
 @login_required, so a signed-in viewer (who sees only the Active Streams tab) could call them with
 curl or the browser console even though the page hides the controls. Now they answer a viewer with
 403 and {"success": false, "error": "Admin privileges required"} and change nothing. An admin is
-not changed, and a signed-out request still goes to the login page.
+not changed, and a signed-out request gets a JSON 401 (ops #1823; it went to the login page before).
 
 Run: python3 -I -m unittest discover -s tests -v   (needs flask, ruamel.yaml, psutil, requests)
 Run against another editor file (the proof that the tests fail without the fix):
@@ -124,12 +124,14 @@ class AdminOnlyRoutes(unittest.TestCase):
                 r = getattr(c, method)(url, json=body) if body is not None else getattr(c, method)(url)
                 self.assertEqual(r.status_code, 403)
 
-    def test_signed_out_still_goes_to_the_login_page(self):
+    def test_signed_out_gets_json_401_not_the_login_page(self):
+        # ops #1823: every /api/ route answers a signed-out fetch with JSON the page can show.
         for method, url, body in ROUTES:
             with self.subTest(url=url):
                 r = self.call(None, method, url, body)
-                self.assertEqual(r.status_code, 302)
-                self.assertIn('/login', r.headers['Location'])
+                self.assertEqual(r.status_code, 401)
+                self.assertTrue(r.is_json)
+                self.assertFalse(r.get_json()['success'])
 
     def test_admin_still_reaches_each_route(self):
         # Not a 403 and not a redirect: the admin's request got as far as the handler.
@@ -167,14 +169,20 @@ class AdminOnlyRoutes(unittest.TestCase):
         callers = {}
         for fn_url in ('/api/recordings/settings', '/api/recordings/delete/', '/api/protocols/toggle',
                        '/api/public-access/toggle', '/api/teststream-viewer/toggle'):
-            for m in re.finditer(r"fetch\('" + re.escape(fn_url), text):
-                if 'POST' not in text[m.start():m.start() + 200]:
+            # ops #1823: the page sends these through mtxSend / mtxSave (POST unless it says GET), not a bare fetch.
+            for m in re.finditer(r"(?:fetch|mtxSend|mtxSave)\('" + re.escape(fn_url), text):
+                call = text[m.start():m.start() + 200]
+                if m.group(0).startswith('fetch'):
+                    reads_only = 'POST' not in call
+                else:
+                    reads_only = "method: 'GET'" in call[:140]
+                if reads_only:
                     continue  # a GET that only reads (loadRecordingSettings) is not one of the six
                 fn = re.findall(r'function (\w+)\(', text[:m.start()])[-1]
                 callers.setdefault(fn, set()).add(fn_url)
         self.assertEqual(set(callers), {'saveRecordingSettings', 'deleteRecording', 'toggleProtocol',
                                         'togglePublicAccess', 'toggleTestStreamViewer'})
-        self.assertNotIn("fetch('/api/srt-passphrase/toggle", text)  # no page code calls it at all
+        self.assertNotRegex(text, r"(?:fetch|mtxSend|mtxSave)\('/api/srt-passphrase/toggle")  # no page code calls it at all
 
 
 if __name__ == '__main__':

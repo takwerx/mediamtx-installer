@@ -406,3 +406,38 @@ Automatic test (runs on every PR): `tests/test_settings_matrix_ops1819.py`. It p
 - Check logs: `sudo journalctl -u mediamtx -f`
 - Restore from backup: `sudo cp /usr/local/etc/mediamtx_backups/LATEST_BACKUP.yml /usr/local/etc/mediamtx.yml`
 - Restart: `sudo systemctl restart mediamtx`
+
+## Every save says "saved" (or says why not)
+
+Every control that saves shows one message box at the top right: green "saved" for 5 seconds,
+yellow "saved, but ..." when MediaMTX did not restart, red with what to do when it did not save.
+The form tabs (Basic Settings, Protocols, HLS Tuning, Advanced YAML, Service Control) show the same
+words in the banner at the top of the page.
+
+For each row: change the value, press the button, **see the message**, then read `mediamtx.yml`
+(or `users.json`) back and check the value is there. Press Restart if the message says it applies
+after a restart, and check MediaMTX is healthy.
+
+| Tab | Control | Where it is saved | Message |
+|---|---|---|---|
+| Recordings | Auto-Record switch + Auto-Delete + **Save Recording Settings** | `mediamtx.yml` `pathDefaults` (`record`, `recordDeleteAfter`) | box "Recording settings saved", and a line under the button "Saved. Auto-record is ON ... (read back from mediamtx.yml)". The switch alone says "Not saved yet". |
+| Basic Settings | Save | `logLevel`, `readTimeout`, `writeTimeout` | banner "saved ... press Restart in Service Control" |
+| Protocols | Save, RTSP Transport and Encryption menus | protocol keys | banner "saved and MediaMTX restarted" |
+| Protocols | on/off switches (RTSP, HLS, SRT, RTMP, WebRTC) | protocol keys | box |
+| HLS Tuning | Save | HLS keys | banner |
+| Advanced YAML | Save / Validate | whole file | banner "YAML saved ... press Restart" |
+| Service Control | Start / Stop / Restart / Backup / Restore | service, backups | banner |
+| Users & Auth | Public Access switch, Test Stream Viewer switch, add / edit / revoke user | `authInternalUsers` | box |
+| Stream Keys | create / rotate / revoke | `authInternalUsers`, `paths` | box |
+| External Sources | add / edit / delete / on-off / SRT mode, Public-Private badge, NetBird disconnect | `paths`, share-mode file | box |
+| Test Streams | delete file, start / stop stream, stop remote push, save / delete profile | test files, profiles | box |
+| Active Streams | Public-Private badge | share-mode file | box |
+| Firewall | add / remove rule | ufw | box |
+| Versions | update channel Main / Dev | `update_channel.json` | box |
+| Web Users | add / edit / delete user, self-registration switch, approve / deny, email settings, test email | `users.json`, email config | box (approve and deny say when the email was not sent) |
+| Styling | remove logo | theme | box |
+
+Also test the failure side once: sign out in another tab and press a save (red "Your sign-in
+ended"), and stop MediaMTX's restart (red or yellow, with "Open Service Control and press Restart").
+
+Automatic test: `tests/test_save_messages_ops1823.py`.

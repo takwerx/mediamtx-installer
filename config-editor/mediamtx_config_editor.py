@@ -1105,10 +1105,60 @@ def hls_fetch_for_share(subpath, query_string=None):
     return data, ct
 
 # Authentication decorator
+CONFIG_LOAD_FAILED = ('Could not read mediamtx.yml, so nothing was saved. MediaMTX may be restarting: '
+                      'wait 10 seconds and try again. If it keeps failing, open Advanced YAML to check the file.')
+CONFIG_SAVE_FAILED = ('Could not write mediamtx.yml, so nothing was saved. Check the disk is not full and that the '
+                      'console may write the file, then try again.')
+
+def plain_reason(err):
+    """A short plain reason for an error, taken from a fixed list of sentences. The raw exception text (a
+    Python message, a systemctl line, a path) is never shown to the user and never sent in an answer:
+    it goes to the log, and the message says where to look (Live Logs)."""
+    text = ' '.join(str(err).split()).lower()
+    for needle, reason in (
+            ('masked', 'the MediaMTX service is masked'),
+            ('no space left', 'the disk is full'),
+            ('read-only file system', 'the disk is read-only'),
+            ('permission denied', 'the console may not write there'),
+            ('not in sudoers', 'the console may not restart the service'),
+            ('interactive authentication', 'the console may not restart the service'),
+            ('not in allow-list', 'the console may not restart the service'),
+            ('denied', 'the console may not do that'),
+            ('could not be found', 'the MediaMTX service or a file was not found'),
+            ('no such file', 'the MediaMTX service or a file was not found'),
+            ('not found', 'the MediaMTX service or a file was not found'),
+            ('timed out', 'it took too long'),
+            ('timeout', 'it took too long'),
+            ('failed', 'MediaMTX did not come back up'),
+    ):
+        if needle in text:
+            return reason
+    return 'an unexpected problem'
+
+
+def _json_str(data, key):
+    """data[key] as a stripped string; a missing or null value is '' (never None.strip())."""
+    return str(data.get(key) or '').strip()
+
+SIGNED_OUT_MESSAGE = 'Your sign-in ended, so nothing was saved. Reload this page, sign in again, then repeat the change.'
+
+def _wants_a_page():
+    """A browser navigating to a URL (a Download link, a Play popup) asks for text/html; fetch() from the page does not."""
+    return request.method == 'GET' and 'text/html' in request.headers.get('Accept', '')
+
+
+def _api_signed_out():
+    """Answer for a /api/ call with no sign-in: JSON the page can show, never the login page
+    (a fetch that follows the redirect gets HTML and its .json() call throws, so the user
+    sees nothing). Page routes still redirect."""
+    return jsonify({'success': False, 'ok': False, 'error': SIGNED_OUT_MESSAGE}), 401
+
 def login_required(f):
     @wraps(f)
     def decorated_function(*args, **kwargs):
         if not session.get('logged_in'):
+            if request.path.startswith('/api/') and not _wants_a_page():
+                return _api_signed_out()
             return redirect(url_for('login'))
         return f(*args, **kwargs)
     return decorated_function
@@ -1118,19 +1168,27 @@ def admin_required(f):
     @wraps(f)
     def decorated_function(*args, **kwargs):
         if not session.get('logged_in'):
+            if request.path.startswith('/api/') and not _wants_a_page():
+                return _api_signed_out()
             return redirect(url_for('login'))
         if session.get('role') != 'admin':
+            if request.path.startswith('/api/') and not _wants_a_page():
+                return jsonify({'success': False, 'ok': False,
+                                'error': 'Only an admin can change this. Sign in with an admin account and try again.'}), 403
             return redirect('/?message=Access denied: Admin privileges required&message_type=danger')
         return f(*args, **kwargs)
     return decorated_function
 
 def admin_api_required(f):
-    """Admin-only API route that the page calls with fetch(). Signed out goes to the
-    login page, like login_required. A signed-in viewer gets a JSON 403, not the
-    redirect to the home page that admin_required gives (ops #1861)."""
+    """Admin-only API route that the page calls with fetch(). Signed out is answered like
+    login_required (JSON 401 for the page's fetch, the login page for a browser opening the
+    URL). A signed-in viewer gets a JSON 403, not the redirect to the home page that
+    admin_required gives (ops #1861, #1823)."""
     @wraps(f)
     def decorated_function(*args, **kwargs):
         if not session.get('logged_in'):
+            if request.path.startswith('/api/') and not _wants_a_page():
+                return _api_signed_out()
             return redirect(url_for('login'))
         if session.get('role') != 'admin':
             return jsonify({'success': False, 'error': 'Admin privileges required'}), 403
@@ -1308,6 +1366,34 @@ def _users_file_unreadable_page(err):
     return ('<!doctype html><meta charset="utf-8"><title>Accounts file could not be read</title>'
             '<body style="font-family:sans-serif;max-width:40em;margin:3em auto;padding:0 1em">'
             '<h2>Accounts file could not be read</h2><p>' + str(escape(str(err))) + '</p></body>'), 503
+
+
+@app.errorhandler(Exception)
+def _api_internal_error(err):
+    """An unexpected crash in a /api/ route answers JSON with words the page can show,
+    never Flask's HTML error page (which the page's .json() call cannot read, so the
+    user saw nothing). Page routes and normal HTTP errors (404, 405 ...) keep Flask's own answer."""
+    from werkzeug.exceptions import HTTPException
+    if isinstance(err, HTTPException):
+        code = err.code or 500
+        if request.path.startswith('/api/') and code >= 400:
+            if code == 413:
+                text = 'That file is too large, so nothing was saved. Pick a smaller file and try again.'
+            elif code in (404, 405):
+                text = 'The console has no such page or action (HTTP %d). Reload the page and try again.' % code
+            else:
+                text = 'The console refused this request (HTTP %d), so nothing was saved. Reload the page and try again.' % code
+            return jsonify({'success': False, 'ok': False, 'error': text}), code
+        return err
+    if not request.path.startswith('/api/'):
+        raise err
+    try:
+        app.logger.exception('Unhandled error in %s %s', request.method, request.path)
+    except Exception:
+        pass
+    return jsonify({'success': False, 'ok': False,
+                    'error': 'The console hit an internal error, so this may not have saved. '
+                             'Open Live Logs to see why, then try again.'}), 500
 
 
 def _keep_unreadable_users_file(reason):
@@ -2303,6 +2389,44 @@ HTML_TEMPLATE = '''
             color: #7dc7ff;
             border: 1px solid #29556b;
         }
+
+        /* One message box for every save: green when it saved, yellow when it saved
+           with a catch, red when it did not (and what to do). See mtxToast() below. */
+        #mtx-toasts {
+            position: fixed;
+            top: 16px;
+            right: 16px;
+            z-index: 10000;
+            display: flex;
+            flex-direction: column;
+            gap: 10px;
+            max-width: min(440px, calc(100vw - 32px));
+        }
+        .mtx-toast {
+            display: flex;
+            align-items: flex-start;
+            gap: 12px;
+            padding: 12px 14px;
+            border-radius: 8px;
+            font-weight: 500;
+            line-height: 1.4;
+            box-shadow: 0 4px 16px rgba(0, 0, 0, 0.45);
+        }
+        .mtx-toast-text { flex: 1; word-break: break-word; white-space: pre-line; }
+        .mtx-toast-close {
+            background: none;
+            border: none;
+            color: inherit;
+            font-size: 20px;
+            line-height: 1;
+            cursor: pointer;
+            padding: 0 2px;
+        }
+        .mtx-toast-success { background: #1e4620; color: #b6ffb6; border: 1px solid #2d6930; }
+        .mtx-toast-warning { background: #4a3d12; color: #ffe08a; border: 1px solid #6b5a1d; }
+        .mtx-toast-error { background: #4a1c1c; color: #ffb0b0; border: 1px solid #6b2929; }
+        .mtx-toast-info { background: #1c3a4a; color: #b0dcff; border: 1px solid #29556b; }
+        .mtx-unsaved { color: #ffe08a; font-weight: 600; margin-left: 12px; }
         
         .service-status {
             display: inline-block;
@@ -2565,7 +2689,7 @@ HTML_TEMPLATE = '''
                 {{ message }}
             </div>
             <script>
-                // Auto-dismiss flash messages after 3 seconds (errors, which can carry
+                // Auto-dismiss flash messages after 6 seconds (errors, which can carry
                 // a firewall warning, stay 15 seconds so they can be read)
                 setTimeout(function() {
                     const msg = document.getElementById('flash-message');
@@ -2581,7 +2705,7 @@ HTML_TEMPLATE = '''
                             window.history.replaceState({}, '', url);
                         }, 500);
                     }
-                }, {{ 15000 if message_type in ('danger', 'warning') else 3000 }});
+                }, {{ 15000 if message_type in ('danger', 'warning') else 6000 }});
             </script>
             {% endif %}
             
@@ -4346,7 +4470,7 @@ HTML_TEMPLATE = '''
                                 Auto-Record Streams
                             </label>
                             <label class="toggle-switch">
-                                <input type="checkbox" id="recording-enabled">
+                                <input type="checkbox" id="recording-enabled" onchange="markRecordingUnsaved()">
                                 <span class="toggle-slider"></span>
                             </label>
                             <p style="margin: 10px 0 0 0; color: #999; font-size: 13px;">
@@ -4359,7 +4483,7 @@ HTML_TEMPLATE = '''
                             <label style="display: block; margin-bottom: 10px; color: #fff; font-weight: bold;">
                                 🗑️ Auto-Delete After
                             </label>
-                            <select id="recording-retention" style="width: 100%; padding: 10px; background: #1a1a1a; color: #fff; border: 1px solid #444; border-radius: 4px;">
+                            <select id="recording-retention" onchange="markRecordingUnsaved()" style="width: 100%; padding: 10px; background: #1a1a1a; color: #fff; border: 1px solid #444; border-radius: 4px;">
                                 <option value="24h">1 Day</option>
                                 <option value="72h">3 Days</option>
                                 <option value="168h">7 Days</option>
@@ -4398,6 +4522,9 @@ HTML_TEMPLATE = '''
                     <button onclick="saveRecordingSettings()" class="btn btn-primary" style="width: 100%;">
                         Save Recording Settings
                     </button>
+                    <p id="recording-save-status" role="status" style="margin: 12px 0 0 0; color: #999; font-size: 14px;">
+                        The switch above does not save by itself. Press Save to apply it (MediaMTX restarts).
+                    </p>
                 </div>
                 
                 <!-- Disk Usage -->
@@ -4582,6 +4709,85 @@ HTML_TEMPLATE = '''
     <script>
         let autoScroll = true;
         let logEventSource = null;
+
+        // ---- One way to say "saved" or "not saved" (ops #1823) ----
+        // mtxToast shows the message box. mtxSend does the request and never throws: a
+        // signed-out session, an HTML error page, or a dead console all come back as
+        // {ok:false, error:'plain words'}. mtxSave = mtxSend + the message box.
+        function mtxToast(kind, text, ms) {
+            var box = document.getElementById('mtx-toasts');
+            if (!box) {
+                box = document.createElement('div');
+                box.id = 'mtx-toasts';
+                box.setAttribute('aria-live', 'polite');
+                document.body.appendChild(box);
+            }
+            var el = document.createElement('div');
+            el.className = 'mtx-toast mtx-toast-' + kind;
+            el.setAttribute('role', kind === 'error' ? 'alert' : 'status');
+            var icons = {success: '✅ ', warning: '⚠️ ', error: '❌ ', info: 'ℹ️ '};
+            var span = document.createElement('span');
+            span.className = 'mtx-toast-text';
+            span.textContent = (icons[kind] || '') + text;
+            var close = document.createElement('button');
+            close.type = 'button';
+            close.className = 'mtx-toast-close';
+            close.setAttribute('aria-label', 'Close message');
+            close.textContent = '×';
+            close.onclick = function() { if (el.parentNode) el.parentNode.removeChild(el); };
+            el.appendChild(span);
+            el.appendChild(close);
+            box.appendChild(el);
+            setTimeout(function() { if (el.parentNode) el.parentNode.removeChild(el); },
+                       ms || (kind === 'success' ? 5000 : 15000));
+            return el;
+        }
+
+        function mtxToastRemove(el) {
+            if (el && el.parentNode) { el.parentNode.removeChild(el); }
+        }
+
+        function mtxSend(url, body, opts) {
+            opts = opts || {};
+            var init = {method: opts.method || 'POST', credentials: 'same-origin', headers: {}};
+            if (body !== undefined && body !== null) {
+                init.headers['Content-Type'] = 'application/json';
+                init.body = JSON.stringify(body);
+            }
+            return fetch(url, init).then(function(r) {
+                var ct = r.headers.get('content-type') || '';
+                if (r.redirected || r.status === 401 || ct.indexOf('json') === -1) {
+                    var signedOut = r.redirected || r.status === 401;
+                    return {ok: false, status: r.status, data: null, warning: '',
+                            error: signedOut
+                                ? 'Your sign-in ended, so nothing was saved. Reload this page, sign in again, then repeat the change.'
+                                : 'The console sent an unexpected answer (HTTP ' + r.status + '), so this may not have saved. Reload the page and check it, then try again.'};
+                }
+                return r.json().then(function(d) {
+                    d = d || {};
+                    var failed = !r.ok || d.success === false || d.ok === false;
+                    return {ok: !failed, status: r.status, data: d, warning: d.warning || '',
+                            error: failed ? (d.error || ('The console answered with an error (HTTP ' + r.status + '), so this may not have saved. Try again.')) : ''};
+                });
+            }).catch(function(e) {
+                return {ok: false, status: 0, data: null, warning: '',
+                        error: 'Could not reach the console, so this may not have saved. Check that the mediamtx-webeditor service is running, reload the page, then try again.'};
+            });
+        }
+
+        function mtxSave(url, body, opts) {
+            opts = opts || {};
+            return mtxSend(url, body, opts).then(function(res) {
+                if (!res.ok) {
+                    mtxToast('error', (opts.failed ? opts.failed + ' ' : '') + res.error);
+                } else if (res.warning) {
+                    mtxToast('warning', res.warning);
+                } else if (opts.saved) {
+                    mtxToast('success', opts.saved);
+                }
+                return res;
+            });
+        }
         
         function scrollToWebUsers() {
             showTab('webusers');
@@ -5067,16 +5273,19 @@ HTML_TEMPLATE = '''
                                 const card = this.closest('div[style*="border-radius: 8px"]');
                                 const shareBtn = (row || card) ? (row || card).querySelector('.share-link-btn') : null;
                                 this.disabled = true;
-                                fetch('/api/share-mode', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ stream: streamName, mode: next }) })
-                                    .then(r => r.json()).then(d => {
-                                        if (d.ok) {
+                                mtxSave('/api/share-mode', { stream: streamName, mode: next },
+                                        { saved: 'Link sharing for "' + streamName + '" is now ' + (next === 'public' ? 'Public (static link).' : 'Private (token link).'),
+                                          failed: 'Link sharing was not changed.' })
+                                    .then(res => {
+                                        if (res.ok) {
                                             this.setAttribute('data-mode', next);
                                             this.textContent = next === 'public' ? 'Public' : 'Private';
                                             this.style.background = next === 'public' ? '#16a34a' : '#dc2626';
                                             this.title = 'Link sharing: ' + (next === 'public' ? 'Static link' : 'Token link') + '. Click to toggle (admin).';
                                             if (shareBtn) shareBtn.setAttribute('data-share-mode', next);
                                         }
-                                    }).finally(() => { this.disabled = false; });
+                                        this.disabled = false;
+                                    });
                             });
                         });
                     } else {
@@ -5158,19 +5367,11 @@ HTML_TEMPLATE = '''
                 return;
             }
             
-            fetch('/api/webeditor/users/add', {
-                method: 'POST',
-                headers: {'Content-Type': 'application/json'},
-                body: JSON.stringify({username, email, password, role})
-            })
-            .then(response => response.json())
-            .then(data => {
-                if (data.success) {
+            mtxSave('/api/webeditor/users/add', {username, email, password, role},
+                    {saved: 'User "' + username + '" added.', failed: 'The user was not added.'}).then(res => {
+                if (res.ok) {
                     hideAddUserForm();
                     loadWebUsers();
-                    alert('User added successfully');
-                } else {
-                    alert('Error: ' + data.error);
                 }
             });
         }
@@ -5178,18 +5379,10 @@ HTML_TEMPLATE = '''
         function deleteUser(username) {
             if (!confirm('Delete user: ' + username + '?')) return;
             
-            fetch('/api/webeditor/users/delete', {
-                method: 'POST',
-                headers: {'Content-Type': 'application/json'},
-                body: JSON.stringify({username})
-            })
-            .then(response => response.json())
-            .then(data => {
-                if (data.success) {
+            mtxSave('/api/webeditor/users/delete', {username},
+                    {saved: 'User "' + username + '" deleted.', failed: 'The user was not deleted.'}).then(res => {
+                if (res.ok) {
                     loadWebUsers();
-                    alert('User deleted');
-                } else {
-                    alert('Error: ' + data.error);
                 }
             });
         }
@@ -5286,17 +5479,10 @@ HTML_TEMPLATE = '''
             const agency = document.getElementById('edit-agency-' + username).value.trim();
             const role = document.getElementById('edit-role-' + username).value;
             
-            fetch('/api/webeditor/users/update', {
-                method: 'POST',
-                headers: {'Content-Type': 'application/json'},
-                body: JSON.stringify({username, email, agency, role})
-            })
-            .then(r => r.json())
-            .then(data => {
-                if (data.success) {
+            mtxSave('/api/webeditor/users/update', {username, email, agency, role},
+                    {saved: 'User "' + username + '" saved.', failed: 'The user was not saved.'}).then(res => {
+                if (res.ok) {
                     loadWebUsers();
-                } else {
-                    alert('Error: ' + data.error);
                 }
             });
         }
@@ -5319,14 +5505,12 @@ HTML_TEMPLATE = '''
         
         function toggleRegistration() {
             const enabled = document.getElementById('registration-toggle').checked;
-            fetch('/api/webeditor/registration/toggle', {
-                method: 'POST',
-                headers: {'Content-Type': 'application/json'},
-                body: JSON.stringify({enabled})
-            })
-            .then(r => r.json())
-            .then(data => {
-                if (!data.success) alert('Error: ' + data.error);
+            mtxSave('/api/webeditor/registration/toggle', {enabled},
+                    {saved: 'Self-registration is now ' + (enabled ? 'ON.' : 'OFF.'), failed: 'Self-registration was not changed.'}).then(res => {
+                if (!res.ok) {
+                    // Put the switch back to what the server really has.
+                    checkRegistrationStatus();
+                }
             });
         }
         
@@ -5444,37 +5628,23 @@ HTML_TEMPLATE = '''
         
         function approveRegistration(username, index) {
             const role = document.getElementById('approve-role-' + index).value;
-            fetch('/api/webeditor/registrations/approve', {
-                method: 'POST',
-                headers: {'Content-Type': 'application/json'},
-                body: JSON.stringify({username, role})
-            })
-            .then(r => r.json())
-            .then(data => {
-                if (data.success) {
+            mtxSave('/api/webeditor/registrations/approve', {username, role},
+                    {saved: 'Approved "' + username + '". They can sign in now.', failed: 'The request was not approved.'}).then(res => {
+                if (res.ok) {
                     loadPendingRegistrations();
                     loadWebUsers();
                     setTimeout(updatePendingUI, 500);
-                } else {
-                    alert('Error: ' + data.error);
                 }
             });
         }
         
         function denyRegistration(username) {
             if (!confirm('Deny registration for ' + username + '?')) return;
-            fetch('/api/webeditor/registrations/deny', {
-                method: 'POST',
-                headers: {'Content-Type': 'application/json'},
-                body: JSON.stringify({username})
-            })
-            .then(r => r.json())
-            .then(data => {
-                if (data.success) {
+            mtxSave('/api/webeditor/registrations/deny', {username},
+                    {saved: 'Denied "' + username + '".', failed: 'The request was not denied.'}).then(res => {
+                if (res.ok) {
                     loadPendingRegistrations();
                     setTimeout(updatePendingUI, 500);
-                } else {
-                    alert('Error: ' + data.error);
                 }
             });
         }
@@ -5557,15 +5727,10 @@ HTML_TEMPLATE = '''
                 notify_email: document.getElementById('notify-email').value
             };
             
-            fetch('/api/webeditor/email/config', {
-                method: 'POST',
-                headers: {'Content-Type': 'application/json'},
-                body: JSON.stringify(config)
-            })
-            .then(r => r.json())
-            .then(data => {
+            mtxSave('/api/webeditor/email/config', config,
+                    {saved: 'Email settings saved. Press "Send test email" to check them.', failed: 'Email settings were not saved.'}).then(res => {
                 const status = document.getElementById('email-status');
-                if (data.success) {
+                if (res.ok) {
                     status.innerHTML = '<span style="color: #4CAF50;">✅ Email settings saved</span>';
                     setTimeout(() => {
                         status.innerHTML = '';
@@ -5574,8 +5739,7 @@ HTML_TEMPLATE = '''
                         loadEmailConfig();
                     }, 1500);
                 } else {
-                    status.innerHTML = '<span style="color: #f44336;">❌ ' + data.error + '</span>';
-                    setTimeout(() => status.innerHTML = '', 3000);
+                    status.textContent = '';
                 }
             });
         }
@@ -5584,16 +5748,16 @@ HTML_TEMPLATE = '''
             const status = document.getElementById('email-status');
             status.innerHTML = '<span style="color: #ff9800;">📨 Sending test email...</span>';
             
-            fetch('/api/webeditor/email/test', {method: 'POST'})
-                .then(r => r.json())
-                .then(data => {
-                    if (data.success) {
-                        status.innerHTML = '<span style="color: #4CAF50;">✅ Test email sent! Check your inbox.</span>';
-                    } else {
-                        status.innerHTML = '<span style="color: #f44336;">❌ ' + data.error + '</span>';
-                    }
-                    setTimeout(() => status.innerHTML = '', 5000);
-                });
+            mtxSend('/api/webeditor/email/test').then(res => {
+                if (res.ok) {
+                    status.innerHTML = '<span style="color: #4CAF50;">✅ Test email sent! Check your inbox.</span>';
+                    mtxToast('success', 'Test email sent. Check your inbox.');
+                } else {
+                    status.textContent = '';
+                    mtxToast('error', 'The test email was not sent. ' + res.error + ' Check the email settings and try again.');
+                }
+                setTimeout(() => status.innerHTML = '', 5000);
+            });
         }
         
         // MediaMTX Users Management
@@ -5713,23 +5877,17 @@ HTML_TEMPLATE = '''
             
             // If editing, use UPDATE endpoint
             if (editingUsername) {
-                fetch('/api/mediamtx/users/update', {
-                    method: 'POST',
-                    headers: {'Content-Type': 'application/json'},
-                    body: JSON.stringify({
-                        oldUsername: editingUsername,
-                        oldIps: editingIps,
-                        oldPass: form.dataset.editingPass,
-                        oldPermissions: form.dataset.editingPerms ? JSON.parse(form.dataset.editingPerms) : null,
-                        groupName,
-                        username,
-                        password,
-                        permissions
-                    })
-                })
-                .then(response => response.json())
-                .then(data => {
-                    if (data.success) {
+                mtxSave('/api/mediamtx/users/update', {
+                    oldUsername: editingUsername,
+                    oldIps: editingIps,
+                    oldPass: form.dataset.editingPass,
+                    oldPermissions: form.dataset.editingPerms ? JSON.parse(form.dataset.editingPerms) : null,
+                    groupName,
+                    username,
+                    password,
+                    permissions
+                }, {saved: 'User "' + username + '" saved. MediaMTX restarted.', failed: 'The user was not updated.'}).then(res => {
+                    if (res.ok) {
                         delete form.dataset.editing;
                         delete form.dataset.editingIps;
                         delete form.dataset.editingPass;
@@ -5737,27 +5895,16 @@ HTML_TEMPLATE = '''
                         hideAddMediaMTXUserForm();
                         loadMediaMTXUsers();
                         reloadYAMLContent();
-                        alert('User updated successfully! MediaMTX will restart.');
-                    } else {
-                        alert('Error updating user: ' + data.error);
                     }
                 });
             } else {
                 // Adding new user
-                fetch('/api/mediamtx/users/add', {
-                    method: 'POST',
-                    headers: {'Content-Type': 'application/json'},
-                    body: JSON.stringify({groupName, username, password, permissions})
-                })
-                .then(response => response.json())
-                .then(data => {
-                    if (data.success) {
+                mtxSave('/api/mediamtx/users/add', {groupName, username, password, permissions},
+                        {saved: 'User "' + username + '" added. MediaMTX restarted.', failed: 'The user was not added.'}).then(res => {
+                    if (res.ok) {
                         hideAddMediaMTXUserForm();
                         loadMediaMTXUsers();
                         reloadYAMLContent();
-                        alert('User added successfully! MediaMTX will restart.');
-                    } else {
-                        alert('Error adding user: ' + data.error);
                     }
                 });
             }
@@ -6076,35 +6223,20 @@ HTML_TEMPLATE = '''
             }
 
             const endpoint = editingSourceName ? '/api/external-sources/edit' : '/api/external-sources/add';
-            const successMsg = editingSourceName ? 'External source updated! MediaMTX will restart.' : 'External source added! MediaMTX will restart.';
+            const successMsg = editingSourceName ? 'External source "' + name + '" updated. MediaMTX restarts to apply it.' : 'External source "' + name + '" added. MediaMTX restarts to apply it.';
 
-            fetch(endpoint, {
-                method: 'POST',
-                headers: {'Content-Type': 'application/json'},
-                body: JSON.stringify(Object.assign({
-                    name: name,
-                    sourceUrl: sourceUrl,
-                    onDemand: !alwaysOn
-                }, klvBody))
-            })
-            .then(function(response) {
-                const ct = response.headers.get('content-type') || '';
-                if (!ct.includes('application/json')) {
-                    return response.text().then(function(t) { throw new Error('Server returned ' + response.status + (t ? ': ' + t.slice(0, 80) : '')); });
-                }
-                return response.json();
-            })
-            .then(function(data) {
-                if (data.success) {
+            mtxSave(endpoint, Object.assign({
+                name: name,
+                sourceUrl: sourceUrl,
+                onDemand: !alwaysOn
+            }, klvBody), {saved: successMsg, failed: 'The external source was not saved.'})
+            .then(function(res) {
+                if (res.ok) {
                     hideAddSourceForm();
                     loadExternalSources();
                     reloadYAMLContent();
-                    alert(successMsg + (data.warning ? '\\n\\n⚠️ ' + data.warning : ''));
-                } else {
-                    alert('Error: ' + (data.error || 'Unknown error'));
                 }
-            })
-            .catch(function(err) { alert('Error: ' + (err.message || String(err))); });
+            });
         });
         
         // --- Netbird link (KLV aggregator connectivity) ---
@@ -6148,8 +6280,11 @@ HTML_TEMPLATE = '''
             var msg = document.getElementById('netbird-msg2');
             if (!confirm('Disconnect this box from the Netbird mesh? KLV → CoT over Netbird will stop reaching the aggregator until you reconnect.')) return;
             msg.style.color = '#888'; msg.textContent = 'Disconnecting…';
-            fetch('/api/netbird/disconnect', { method: 'POST' }).then(r => r.json()).then(() => loadNetbirdStatus())
-                .catch(() => { msg.style.color = '#dc2626'; msg.textContent = 'Request failed'; });
+            mtxSave('/api/netbird/disconnect', null, { saved: 'Disconnected from the Netbird mesh.', failed: 'Netbird was not disconnected.' })
+                .then(res => {
+                    if (!res.ok) { msg.style.color = '#dc2626'; msg.textContent = res.error; }
+                    loadNetbirdStatus();
+                });
         }
 
         function loadExternalSources() {
@@ -6276,9 +6411,11 @@ HTML_TEMPLATE = '''
                             const row = this.closest('tr');
                             const copyBtn = row ? row.querySelector('.external-copy-link-btn') : null;
                             this.disabled = true;
-                            fetch('/api/share-mode', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ stream: name, mode: next }) })
-                                .then(r => r.json()).then(d => {
-                                    if (d.ok) {
+                            mtxSave('/api/share-mode', { stream: name, mode: next },
+                                    { saved: 'Link sharing for "' + name + '" is now ' + (next === 'public' ? 'Public (static link).' : 'Private (token link).'),
+                                      failed: 'Link sharing was not changed.' })
+                                .then(res => {
+                                    if (res.ok) {
                                         this.setAttribute('data-mode', next);
                                         this.textContent = next === 'public' ? 'Public' : 'Private';
                                         this.style.background = next === 'public' ? '#16a34a' : '#dc2626';
@@ -6287,7 +6424,8 @@ HTML_TEMPLATE = '''
                                             copyBtn.textContent = next === 'public' ? '📋 Copy link' : '🔗 Generate Share Link';
                                         }
                                     }
-                                }).finally(() => { this.disabled = false; });
+                                    this.disabled = false;
+                                });
                         });
                     });
                     // Simulate link: set SOURCE_IP from this source and turn simulator ON
@@ -6327,22 +6465,14 @@ HTML_TEMPLATE = '''
         function deleteExternalSource(name) {
             if (!confirm('Delete external source "' + name + '"? This will remove the path from MediaMTX.')) return;
             
-            fetch('/api/external-sources/delete', {
-                method: 'POST',
-                headers: {'Content-Type': 'application/json'},
-                body: JSON.stringify({name: name})
-            })
-            .then(response => response.json())
-            .then(data => {
-                if (data.success) {
+            mtxSave('/api/external-sources/delete', {name: name},
+                    {saved: 'External source "' + name + '" deleted. MediaMTX restarts to apply it.', failed: 'The external source was not deleted.'})
+            .then(res => {
+                if (res.ok) {
                     loadExternalSources();
                     reloadYAMLContent();
-                    alert('External source deleted! MediaMTX will restart.');
-                } else {
-                    alert('Error: ' + data.error);
                 }
-            })
-            .catch(err => alert('Error deleting source: ' + err.message));
+            });
         }
         
         function toggleExternalSource(name) {
@@ -6352,23 +6482,12 @@ HTML_TEMPLATE = '''
                 btn.style.opacity = '0.5';
             });
             
-            fetch('/api/external-sources/toggle', {
-                method: 'POST',
-                headers: {'Content-Type': 'application/json'},
-                body: JSON.stringify({name: name})
-            })
-            .then(response => response.json())
-            .then(data => {
-                if (data.success) {
-                    loadExternalSources();
+            mtxSave('/api/external-sources/toggle', {name: name},
+                    {saved: 'External source "' + name + '" switched.', failed: 'The external source was not switched.'})
+            .then(res => {
+                if (res.ok) {
                     reloadYAMLContent();
-                } else {
-                    alert('Error: ' + data.error);
-                    loadExternalSources();
                 }
-            })
-            .catch(err => {
-                alert('Error toggling source: ' + err.message);
                 loadExternalSources();
             });
         }
@@ -6380,23 +6499,12 @@ HTML_TEMPLATE = '''
                 btn.style.opacity = '0.5';
             });
             
-            fetch('/api/external-sources/switch-mode', {
-                method: 'POST',
-                headers: {'Content-Type': 'application/json'},
-                body: JSON.stringify({name: name})
-            })
-            .then(response => response.json())
-            .then(data => {
-                if (data.success) {
-                    loadExternalSources();
+            mtxSave('/api/external-sources/switch-mode', {name: name},
+                    {saved: 'SRT mode for "' + name + '" switched.', failed: 'The SRT mode was not switched.'})
+            .then(res => {
+                if (res.ok) {
                     reloadYAMLContent();
-                } else {
-                    alert('Error: ' + data.error);
-                    loadExternalSources();
                 }
-            })
-            .catch(err => {
-                alert('Error switching mode: ' + err.message);
                 loadExternalSources();
             });
         }
@@ -6648,23 +6756,20 @@ HTML_TEMPLATE = '''
         }
 
         function streamKeyAction(url, body, doneMessage) {
-            return fetch(url, {
-                method: 'POST',
-                headers: {'Content-Type': 'application/json'},
-                body: JSON.stringify(body)
-            })
-            .then(r => r.json())
-            .then(data => {
-                if (data.success) {
+            return mtxSend(url, body).then(res => {
+                if (res.ok) {
                     loadStreamKeys();
                     if (typeof reloadYAMLContent === 'function') reloadYAMLContent();
-                    alert(doneMessage + (data.restarted ? ' MediaMTX had to restart to apply it, so live streams reconnected.' : ''));
+                    if (res.warning) {
+                        mtxToast('warning', res.warning);
+                    } else {
+                        mtxToast('success', doneMessage + (res.data && res.data.restarted ? ' MediaMTX had to restart to apply it, so live streams reconnected.' : ''));
+                    }
                 } else {
-                    alert('Error: ' + data.error);
+                    mtxToast('error', 'The stream key was not changed. ' + res.error);
                 }
-                return data;
-            })
-            .catch(err => alert('Error: ' + err));
+                return res.data;
+            });
         }
 
         function createStreamKey() {
@@ -6786,19 +6891,12 @@ HTML_TEMPLATE = '''
             const username = user.user;
             if (!confirm('Revoke access for user: ' + username + '?')) return;
 
-            fetch('/api/mediamtx/users/revoke', {
-                method: 'POST',
-                headers: {'Content-Type': 'application/json'},
-                body: JSON.stringify({username, ips: user.ips || [], pass: user.pass || '', permissions: user.permissions || []})
-            })
-            .then(response => response.json())
-            .then(data => {
-                if (data.success) {
+            mtxSave('/api/mediamtx/users/revoke',
+                    {username, ips: user.ips || [], pass: user.pass || '', permissions: user.permissions || []},
+                    {saved: 'User "' + username + '" revoked. MediaMTX restarted.', failed: 'The user was not revoked.'}).then(res => {
+                if (res.ok) {
                     loadMediaMTXUsers();
                     reloadYAMLContent();
-                    alert('User revoked! MediaMTX will restart.');
-                } else {
-                    alert('Error: ' + data.error);
                 }
             });
         }
@@ -7367,8 +7465,9 @@ HTML_TEMPLATE = '''
         
         function deleteTestFile(filename) {
             if (!confirm('Delete ' + filename + '?')) return;
-            fetch('/api/test/delete/' + filename, {method: 'POST'}).then(function(r) { return r.json(); }).then(function(data) {
-                if (data.success) { loadTestFiles(); } else { alert('Error: ' + data.error); }
+            mtxSave('/api/test/delete/' + encodeURIComponent(filename), null,
+                    {saved: 'Test file deleted: ' + filename, failed: 'The test file was not deleted.'}).then(function(res) {
+                if (res.ok) { loadTestFiles(); }
             });
         }
         
@@ -7430,13 +7529,11 @@ HTML_TEMPLATE = '''
         }
         
         function playTestStream(filename) {
-            fetch('/api/test/stream/start/' + filename, {method: 'POST'}).then(function(r) { return r.json(); }).then(function(data) {
-                if (data.success) {
-                    alert('Stream started!');
+            mtxSave('/api/test/stream/start/' + encodeURIComponent(filename), null,
+                    {saved: 'Test stream started: ' + filename, failed: 'The test stream did not start.'}).then(function(res) {
+                if (res.ok) {
                     updateStreamURLs();
                     loadTestFiles();
-                } else {
-                    alert('Error: ' + data.error);
                 }
             });
         }
@@ -7515,12 +7612,11 @@ HTML_TEMPLATE = '''
         
         function stopTestStream() {
             if (!confirm('Stop streaming?')) return;
-            fetch('/api/test/stream/stop', {method: 'POST'}).then(function(r) { return r.json(); }).then(function(data) {
-                if (data.success) {
+            mtxSave('/api/test/stream/stop', null,
+                    {saved: 'Test stream stopped.', failed: 'The test stream did not stop.'}).then(function(res) {
+                if (res.ok) {
                     document.getElementById('stream-urls-content').innerHTML = '<p style="color: #999; font-style: italic;">Start streaming to see URLs...</p>';
                     loadTestFiles();
-                } else {
-                    alert('Error: ' + data.error);
                 }
             });
         }
@@ -7688,11 +7784,10 @@ HTML_TEMPLATE = '''
 
         function stopRemotePush() {
             if (!confirm('Stop pushing to remote server?')) return;
-            fetch('/api/test/remote/stop', {method: 'POST'}).then(function(r) { return r.json(); }).then(function(data) {
-                if (data.success) {
+            mtxSave('/api/test/remote/stop', null,
+                    {saved: 'Remote push stopped.', failed: 'The remote push did not stop.'}).then(function(res) {
+                if (res.ok) {
                     updateRemotePushStatus();
-                } else {
-                    alert('Error: ' + data.error);
                 }
             });
         }
@@ -7756,58 +7851,75 @@ HTML_TEMPLATE = '''
                 passphrase: document.getElementById('remote-push-passphrase').value,
                 conn_timeout: document.getElementById('remote-push-conntimeout').value.trim()
             };
-            fetch('/api/test/remote/profiles/save', {
-                method: 'POST',
-                headers: {'Content-Type': 'application/json'},
-                body: JSON.stringify(payload)
-            }).then(function(r) { return r.json(); }).then(function(data) {
-                if (data.success) {
-                    remotePushProfiles = data.profiles || {};
+            mtxSave('/api/test/remote/profiles/save', payload,
+                    {saved: 'Profile "' + name + '" saved.', failed: 'The profile was not saved.'}).then(function(res) {
+                if (res.ok) {
+                    remotePushProfiles = res.data.profiles || {};
                     loadRemoteProfilesList();
                     document.getElementById('remote-profile-select').value = name;
-                    alert('Profile "' + name + '" saved');
-                } else {
-                    alert('Error: ' + data.error);
                 }
-            }).catch(function(err) { alert('Error: ' + err); });
+            });
         }
 
         function deleteRemoteProfile() {
             var name = document.getElementById('remote-profile-select').value;
             if (!name) { alert('Select a profile to delete'); return; }
             if (!confirm('Delete profile "' + name + '"?')) return;
-            fetch('/api/test/remote/profiles/delete', {
-                method: 'POST',
-                headers: {'Content-Type': 'application/json'},
-                body: JSON.stringify({name: name})
-            }).then(function(r) { return r.json(); }).then(function(data) {
-                if (data.success) {
+            mtxSave('/api/test/remote/profiles/delete', {name: name},
+                    {saved: 'Profile "' + name + '" deleted.', failed: 'The profile was not deleted.'}).then(function(res) {
+                if (res.ok) {
                     loadRemoteProfilesList();
-                } else {
-                    alert('Error: ' + data.error);
                 }
             });
         }
 
         // === RECORDING FUNCTIONS ===
         
-        function loadRecordingSettings() {
-            fetch('/api/recordings/settings')
-                .then(r => r.json())
-                .then(data => {
-                    document.getElementById('recording-enabled').checked = data.enabled || false;
-                    
-                    // Map 0s (from YAML) back to 0 (dropdown value for "Never")
-                    let retention = data.retention || '168h';
-                    if (retention === '0s') {
-                        retention = '0';
-                    }
-                    document.getElementById('recording-retention').value = retention;
-                    
-                    // Load timezone from localStorage
-                    const savedTimezone = localStorage.getItem('recording-timezone') || 'UTC';
-                    document.getElementById('recording-timezone').value = savedTimezone;
-                });
+        function setRecordingStatus(kind, text) {
+            const el = document.getElementById('recording-save-status');
+            if (!el) { return; }
+            el.textContent = text;
+            el.style.color = kind === 'ok' ? '#7dff7d' : (kind === 'warn' ? '#ffe08a' : (kind === 'error' ? '#ff7d7d' : '#999'));
+        }
+
+        function recordingSummary() {
+            const sel = document.getElementById('recording-retention');
+            const on = document.getElementById('recording-enabled').checked;
+            const keep = sel.options[sel.selectedIndex] ? sel.options[sel.selectedIndex].text : sel.value;
+            return 'Auto-record is ' + (on ? 'ON' : 'OFF') + '. Recordings are kept: ' + keep + '.';
+        }
+
+        // The switch and the menu only change the page. Say so until Save is pressed.
+        function markRecordingUnsaved() {
+            setRecordingStatus('warn', 'Not saved yet. Press "Save Recording Settings" to apply: ' + recordingSummary());
+        }
+
+        function loadRecordingSettings(keepStatus) {
+            return mtxSend('/api/recordings/settings', null, {method: 'GET'}).then(res => {
+                const data = res.data || {};
+                if (!res.ok || data.error) {
+                    const why = res.error || data.error;
+                    mtxToast('warning', why);
+                    setRecordingStatus('error', why);
+                    return res;
+                }
+                document.getElementById('recording-enabled').checked = data.enabled || false;
+                
+                // Map 0s (from YAML) back to 0 (dropdown value for "Never")
+                let retention = data.retention || '168h';
+                if (retention === '0s') {
+                    retention = '0';
+                }
+                document.getElementById('recording-retention').value = retention;
+                
+                // Load timezone from localStorage
+                const savedTimezone = localStorage.getItem('recording-timezone') || 'UTC';
+                document.getElementById('recording-timezone').value = savedTimezone;
+                if (!keepStatus) {
+                    setRecordingStatus('', 'Showing what is saved in mediamtx.yml: ' + recordingSummary());
+                }
+                return res;
+            });
         }
         
         function saveRecordingSettings() {
@@ -7817,22 +7929,29 @@ HTML_TEMPLATE = '''
             
             // Save timezone to localStorage
             localStorage.setItem('recording-timezone', timezone);
+            setRecordingStatus('', 'Saving...');
             
-            fetch('/api/recordings/settings', {
-                method: 'POST',
-                headers: {'Content-Type': 'application/json'},
-                body: JSON.stringify({enabled, retention})
-            })
-            .then(r => r.json())
-            .then(data => {
-                if (data.success) {
-                    alert('✅ Recording settings saved! MediaMTX will restart.');
-                    loadRecordingSettings();
-                    // Wait 3 seconds for MediaMTX to restart before reloading recordings list
-                    setTimeout(loadRecordings, 3000);
-                } else {
-                    alert('❌ Error: ' + data.error);
+            mtxSave('/api/recordings/settings', {enabled, retention}, {
+                failed: 'Recording settings were not saved.'
+            }).then(res => {
+                if (!res.ok) {
+                    setRecordingStatus('error', 'Not saved: ' + res.error);
+                    return;
                 }
+                // Show what the server read back from mediamtx.yml, not what the page assumed.
+                const d = res.data || {};
+                const keepText = d.retention === '0s' ? 'forever' : d.retention;
+                const line = 'Saved. Auto-record is ' + (d.enabled ? 'ON' : 'OFF') + ', recordings kept ' + keepText +
+                    ' (read back from mediamtx.yml at ' + new Date().toLocaleTimeString() + ').';
+                if (res.warning) {
+                    setRecordingStatus('warn', line + ' ' + res.warning);
+                } else {
+                    setRecordingStatus('ok', line + ' MediaMTX restarted.');
+                    mtxToast('success', 'Recording settings saved. Auto-record is ' + (d.enabled ? 'ON' : 'OFF') + '. MediaMTX restarted.');
+                }
+                loadRecordingSettings(true);
+                // Wait 3 seconds for MediaMTX to restart before reloading recordings list
+                setTimeout(loadRecordings, 3000);
             });
         }
         
@@ -8050,14 +8169,12 @@ HTML_TEMPLATE = '''
         function deleteRecording(filename) {
             if (!confirm('Delete recording: ' + filename + '?')) return;
             
-            fetch('/api/recordings/delete/' + filename, {method: 'POST'})
-                .then(r => r.json())
-                .then(data => {
-                    if (data.success) {
+            mtxSave('/api/recordings/delete/' + encodeURIComponent(filename), null,
+                    { saved: 'Recording deleted: ' + filename, failed: 'The recording was not deleted.' })
+                .then(res => {
+                    if (res.ok) {
                         loadRecordings();
                         loadDiskUsage();
-                    } else {
-                        alert('Error: ' + data.error);
                     }
                 });
         }
@@ -8627,13 +8744,12 @@ HTML_TEMPLATE = '''
 
         function setUpdateChannel(ch) {
             if (ch === 'dev' && !confirm('Switch to the DEV channel?\\n\\nDev builds come straight off the dev branch and may be unstable — use only on test boxes. After switching, click Update Web Editor to pull the latest dev build. Switch back to Main anytime to return to the released version.')) return;
-            fetch('/api/update-channel', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ channel: ch }) })
-            .then(res => res.json())
-            .then(data => {
-                if (data.success) { applyChannelUI(data.channel); loadVersionsWebEditor(); }
-                else { alert(data.error || 'Failed to switch channel'); }
-            })
-            .catch(() => alert('Request failed'));
+            mtxSave('/api/update-channel', { channel: ch },
+                    { saved: 'Update channel is now ' + (ch === 'dev' ? 'Dev. Press Update Web Editor to pull the latest dev build.' : 'Main (released versions).'),
+                      failed: 'The update channel was not changed.' })
+            .then(res => {
+                if (res.ok) { applyChannelUI(res.data.channel); loadVersionsWebEditor(); }
+            });
         }
 
         function versionNoticeHtml(data) {
@@ -8843,41 +8959,27 @@ HTML_TEMPLATE = '''
             
             if (!confirm('Add firewall rule: allow port ' + port + '/' + proto + '?')) return;
             
-            fetch('/api/firewall/add', {
-                method: 'POST',
-                headers: {'Content-Type': 'application/json'},
-                body: JSON.stringify({port: parseInt(port), protocol: proto, description: desc})
-            })
-            .then(res => res.json())
-            .then(data => {
-                if (data.success) {
+            mtxSave('/api/firewall/add', {port: parseInt(port), protocol: proto, description: desc},
+                    {saved: 'Firewall rule added: port ' + port + '/' + proto + ' is open.', failed: 'The firewall rule was not added.'})
+            .then(res => {
+                if (res.ok) {
                     document.getElementById('fw-port').value = '';
                     document.getElementById('fw-description').value = '';
                     loadFirewallRules();
-                } else {
-                    alert('Failed to add rule: ' + (data.error || 'Unknown error'));
                 }
-            })
-            .catch(err => alert('Error: ' + err));
+            });
         }
         
         function removeFirewallRule(ruleText) {
             if (!confirm('Remove firewall rule: ' + ruleText + '?\\n\\nThis may block access to a service.')) return;
             
-            fetch('/api/firewall/remove', {
-                method: 'POST',
-                headers: {'Content-Type': 'application/json'},
-                body: JSON.stringify({rule: ruleText})
-            })
-            .then(res => res.json())
-            .then(data => {
-                if (data.success) {
+            mtxSave('/api/firewall/remove', {rule: ruleText},
+                    {saved: 'Firewall rule removed: ' + ruleText, failed: 'The firewall rule was not removed.'})
+            .then(res => {
+                if (res.ok) {
                     loadFirewallRules();
-                } else {
-                    alert('Failed to remove rule: ' + (data.error || 'Unknown error'));
                 }
-            })
-            .catch(err => alert('Error: ' + err));
+            });
         }
         
         // === END FIREWALL TAB FUNCTIONS ===
@@ -8908,36 +9010,29 @@ HTML_TEMPLATE = '''
             const isEnabled = toggle.checked;
             
             const action = isEnabled ? 'Enabling' : 'Disabling';
-            const statusMsg = document.createElement('div');
-            statusMsg.style.cssText = 'position: fixed; top: 20px; right: 20px; background: #2196F3; color: white; padding: 15px 20px; border-radius: 6px; z-index: 10000;';
-            statusMsg.textContent = action + ' public access... Restarting MediaMTX...';
-            document.body.appendChild(statusMsg);
+            const busy = mtxToast('info', action + ' public access... Restarting MediaMTX...', 90000);
             
-            fetch('/api/public-access/toggle', {method: 'POST'})
-                .then(r => r.json())
-                .then(data => {
-                    document.body.removeChild(statusMsg);
-                    if (data.success) {
-                        alert(data.message + '\\n\\nMediaMTX has been restarted.');
-                        // Delay starts AFTER user clicks OK on the alert
-                        if (typeof loadMediaMTXUsers === 'function') {
-                            setTimeout(function() {
-                                loadMediaMTXUsers();
-                                // Retry again after 3 more seconds in case first attempt got empty
-                                setTimeout(loadMediaMTXUsers, 3000);
-                            }, 2000);
-                        }
-                        setTimeout(loadPublicAccessStatus, 2000);
+            mtxSend('/api/public-access/toggle').then(res => {
+                mtxToastRemove(busy);
+                if (res.ok) {
+                    if (res.warning) {
+                        mtxToast('warning', res.warning);
                     } else {
-                        alert('Error: ' + data.error);
-                        loadPublicAccessStatus();
+                        mtxToast('success', ((res.data && res.data.message) || 'Public access changed.') + ' MediaMTX has been restarted.');
                     }
-                })
-                .catch(err => {
-                    document.body.removeChild(statusMsg);
-                    alert('Error: ' + err);
+                    if (typeof loadMediaMTXUsers === 'function') {
+                        setTimeout(function() {
+                            loadMediaMTXUsers();
+                            // Retry again after 3 more seconds in case first attempt got empty
+                            setTimeout(loadMediaMTXUsers, 3000);
+                        }, 2000);
+                    }
+                    setTimeout(loadPublicAccessStatus, 2000);
+                } else {
+                    mtxToast('error', 'Public access was not changed. ' + res.error);
                     loadPublicAccessStatus();
-                });
+                }
+            });
         }
         
         // Test Stream Viewer Toggle
@@ -8955,27 +9050,21 @@ HTML_TEMPLATE = '''
             const isEnabled = toggle.checked;
             
             const action = isEnabled ? 'Enabling' : 'Disabling';
-            const statusMsg = document.createElement('div');
-            statusMsg.style.cssText = 'position: fixed; top: 20px; right: 20px; background: #2196F3; color: white; padding: 15px 20px; border-radius: 6px; z-index: 10000;';
-            statusMsg.textContent = action + ' test stream viewer... Restarting MediaMTX...';
-            document.body.appendChild(statusMsg);
+            const busy = mtxToast('info', action + ' test stream viewer... Restarting MediaMTX...', 90000);
             
-            fetch('/api/teststream-viewer/toggle', {method: 'POST'})
-                .then(r => r.json())
-                .then(data => {
-                    document.body.removeChild(statusMsg);
-                    if (data.success) {
-                        alert(data.message + '\\n\\nMediaMTX has been restarted.');
+            mtxSend('/api/teststream-viewer/toggle').then(res => {
+                mtxToastRemove(busy);
+                if (res.ok) {
+                    if (res.warning) {
+                        mtxToast('warning', res.warning);
                     } else {
-                        alert('Error: ' + data.error);
-                        loadTestStreamViewerStatus();
+                        mtxToast('success', ((res.data && res.data.message) || 'Test stream viewer changed.') + ' MediaMTX has been restarted.');
                     }
-                })
-                .catch(err => {
-                    document.body.removeChild(statusMsg);
-                    alert('Error: ' + err);
+                } else {
+                    mtxToast('error', 'The test stream viewer was not changed. ' + res.error);
                     loadTestStreamViewerStatus();
-                });
+                }
+            });
         }
         
         // SRT Passphrase Status (read-only display)
@@ -9034,31 +9123,21 @@ HTML_TEMPLATE = '''
                 return;
             }
             
-            const statusMsg = document.createElement('div');
-            statusMsg.style.cssText = 'position: fixed; top: 20px; right: 20px; background: #2196F3; color: white; padding: 15px 20px; border-radius: 6px; z-index: 10000;';
-            statusMsg.textContent = `${isEnabled ? 'Enabling' : 'Disabling'} ${protocol.toUpperCase()}... Restarting MediaMTX...`;
-            document.body.appendChild(statusMsg);
+            const busy = mtxToast('info', `${isEnabled ? 'Enabling' : 'Disabling'} ${protocol.toUpperCase()}... Restarting MediaMTX...`, 90000);
             
-            fetch('/api/protocols/toggle', {
-                method: 'POST',
-                headers: {'Content-Type': 'application/json'},
-                body: JSON.stringify({protocol: protocol, enabled: isEnabled})
-            })
-                .then(r => r.json())
-                .then(data => {
-                    document.body.removeChild(statusMsg);
-                    if (data.success) {
-                        alert(data.message + '\\n\\nMediaMTX has been restarted.');
+            mtxSend('/api/protocols/toggle', {protocol: protocol, enabled: isEnabled}).then(res => {
+                mtxToastRemove(busy);
+                if (res.ok) {
+                    if (res.warning) {
+                        mtxToast('warning', res.warning);
                     } else {
-                        alert('Error: ' + data.error);
-                        loadProtocolStatuses();
+                        mtxToast('success', ((res.data && res.data.message) || (protocol.toUpperCase() + ' changed.')) + '\\n\\nMediaMTX has been restarted.');
                     }
-                })
-                .catch(err => {
-                    document.body.removeChild(statusMsg);
-                    alert('Error: ' + err);
+                } else {
+                    mtxToast('error', protocol.toUpperCase() + ' was not changed. ' + res.error);
                     loadProtocolStatuses();
-                });
+                }
+            });
         }
         
         // Load toggle states on page load
@@ -9227,10 +9306,9 @@ HTML_TEMPLATE = '''
         }
         
         function removeLogo() {
-            fetch('/api/theme/logo/remove', { method: 'POST' })
-            .then(res => res.json())
-            .then(data => {
-                if (data.success) {
+            mtxSave('/api/theme/logo/remove', null, { saved: 'Logo removed.', failed: 'The logo was not removed.' })
+            .then(res => {
+                if (res.ok) {
                     // Hide header logo
                     document.getElementById('agency-logo-img').style.display = 'none';
                     document.getElementById('agency-logo-placeholder').style.display = 'none';
@@ -9496,6 +9574,12 @@ def read_yaml_users():
 
 _CFG_CONTROL_CHARS = re.compile(r'[\x00-\x1f\x7f]')
 
+
+class SettingRefused(ValueError):
+    """A value the form sent is refused. The text is ours, written for the user (it names the
+    field), so a form save shows it as it is. Any other error text is kept out of the page (flash_failure)."""
+
+
 def config_value(value, pattern, label):
     """Return `value` (trimmed) when it fully matches `pattern`, else raise ValueError.
 
@@ -9505,7 +9589,7 @@ def config_value(value, pattern, label):
     """
     text = '' if value is None else str(value).strip()
     if not re.fullmatch(pattern, text):
-        raise ValueError(f'Invalid value for {label}')
+        raise SettingRefused(f'Invalid value for {label}')
     return text
 
 CFG_PORT = r'\d{1,5}'
@@ -9517,7 +9601,7 @@ CFG_HOST_CHARS = r'[A-Za-z0-9._:\[\]-]*'
 def config_port(value, label):
     text = config_value(value, CFG_PORT, label)
     if not 1 <= int(text) <= 65535:
-        raise ValueError(f'Invalid value for {label}')
+        raise SettingRefused(f'Invalid value for {label}')
     return text
 
 # MediaMTX stops at start with "'writeQueueSize' must be a power of two" for any other number, and the
@@ -9528,7 +9612,7 @@ def config_write_queue_size(value):
     """Return the Write Queue Size as text when MediaMTX accepts it, else raise ValueError."""
     text = '' if value is None else str(value).strip()
     if text not in {str(n) for n in WRITE_QUEUE_SIZES}:
-        raise ValueError('Write Queue Size must be a power of two: ' + ', '.join(str(n) for n in WRITE_QUEUE_SIZES)
+        raise SettingRefused('Write Queue Size must be a power of two: ' + ', '.join(str(n) for n in WRITE_QUEUE_SIZES)
                          + '. MediaMTX refuses any other number and would keep restarting.')
     return text
 
@@ -9561,7 +9645,7 @@ def set_config_line(prefix, new_lines, insert_after=None, insert_before=None, re
         new_lines = [new_lines]
     for line in new_lines:
         if _CFG_CONTROL_CHARS.search(line):
-            raise ValueError('Config values cannot contain line breaks or control characters')
+            raise SettingRefused('Config values cannot contain line breaks or control characters')
     with open(CONFIG_FILE, 'r') as f:
         lines = f.readlines()
     out = []
@@ -10128,7 +10212,7 @@ def forgot_password():
         
         if email:
             users = load_users()
-            user = next((u for u in users if u.get('email', '').lower() == email), None)
+            user = next((u for u in users if (u.get('email') or '').lower() == email), None)
             
             if user:
                 import secrets, datetime
@@ -10311,7 +10395,7 @@ def change_password():
     current_password = request.form.get('current_password')
     new_password = request.form.get('new_password')
     confirm_password = request.form.get('confirm_password')
-    tab = request.form.get('current_tab', 'account')
+    tab = clean_tab(request.form.get('current_tab'), 'account')
     
     username = session.get('username')
     users = load_users()
@@ -10604,10 +10688,10 @@ def api_get_webeditor_users():
 @admin_required
 def api_add_webeditor_user():
     """Add new web editor user (admin only)"""
-    data = request.get_json()
-    username = data.get('username', '').strip()
-    email = data.get('email', '').strip()
-    password = data.get('password', '').strip()
+    data = request.get_json(silent=True) or {}
+    username = _json_str(data, 'username')
+    email = _json_str(data, 'email')
+    password = _json_str(data, 'password')
     role = data.get('role', 'viewer')
     
     if not username or not password:
@@ -10620,7 +10704,7 @@ def api_add_webeditor_user():
         return jsonify({'success': False, 'error': password_problem(password)}), 400
     
     if role not in ['admin', 'viewer']:
-        return jsonify({'success': False, 'error': 'Invalid role'}), 400
+        return jsonify({'success': False, 'error': 'Role must be admin or viewer. Nothing was changed.'}), 400
     
     users = load_users()
     
@@ -10637,13 +10721,15 @@ def api_add_webeditor_user():
 @admin_required
 def api_delete_webeditor_user():
     """Delete web editor user (admin only)"""
-    data = request.get_json()
+    data = request.get_json(silent=True) or {}
     username = data.get('username', '')
     
     if username == session.get('username'):
         return jsonify({'success': False, 'error': 'Cannot delete your own account'}), 400
     
     users = load_users()
+    if not any(u['username'] == username for u in users):
+        return jsonify({'success': False, 'error': f'User "{username}" was not found. Reload the page; someone may have deleted it already.'}), 404
     users = [u for u in users if u['username'] != username]
     save_users(users)
     
@@ -10653,14 +10739,14 @@ def api_delete_webeditor_user():
 @admin_required
 def api_update_webeditor_user():
     """Update web editor user email and role (admin only)"""
-    data = request.get_json()
-    username = data.get('username', '').strip()
-    email = data.get('email', '').strip()
-    agency = data.get('agency', '').strip()
+    data = request.get_json(silent=True) or {}
+    username = _json_str(data, 'username')
+    email = _json_str(data, 'email')
+    agency = _json_str(data, 'agency')
     role = data.get('role', '')
     
     if role not in ['admin', 'viewer']:
-        return jsonify({'success': False, 'error': 'Invalid role'}), 400
+        return jsonify({'success': False, 'error': 'Role must be admin or viewer. Nothing was changed.'}), 400
     
     users = load_users()
     user = next((u for u in users if u['username'] == username), None)
@@ -10691,7 +10777,7 @@ def api_registration_status():
 @admin_required
 def api_registration_toggle():
     """Enable or disable self-registration"""
-    data = request.get_json()
+    data = request.get_json(silent=True) or {}
     enabled = data.get('enabled', False)
     flag_file = '/opt/mediamtx-webeditor/registration_enabled'
     
@@ -10724,16 +10810,23 @@ def api_get_pending_registrations():
              'username': p['username'], 'reason': p.get('reason', ''), 'requested_at': p['requested_at']} for p in pending]
     return jsonify({'pending': safe})
 
+def _mail_not_sent_note(kind, reason):
+    """Plain sentence for the admin when the approval or denial email did not go out."""
+    reason = ' '.join(str(reason or 'no reason given').split())[:160]
+    return (f'Done, but the {kind} email was not sent ({reason}). Tell the person yourself, '
+            'and check Web Users > Email settings.')
+
+
 @app.route('/api/webeditor/registrations/approve', methods=['POST'])
 @admin_required
 def api_approve_registration():
     """Approve a pending registration"""
-    data = request.get_json()
-    username = data.get('username', '').strip()
+    data = request.get_json(silent=True) or {}
+    username = _json_str(data, 'username')
     role = data.get('role', 'viewer')
     
     if role not in ['admin', 'viewer']:
-        return jsonify({'success': False, 'error': 'Invalid role'}), 400
+        return jsonify({'success': False, 'error': 'Role must be admin or viewer. Nothing was changed.'}), 400
     
     pending = load_pending_registrations()
     reg = next((p for p in pending if p['username'] == username), None)
@@ -10763,7 +10856,9 @@ def api_approve_registration():
     
     print(f"✓ Approved registration: {username} as {role}", flush=True)
     
-    # Send approval email to user
+    # Send approval email to user. The approval stands either way; if the mail fails the
+    # admin is told, because the user is waiting for it.
+    email_warning = ''
     try:
         theme = load_theme()
         login_url = console_url('login')
@@ -10778,23 +10873,27 @@ def api_approve_registration():
             <p style="color: #999; font-size: 12px;">{theme['headerTitle']} · MediaMTX Config Editor {CURRENT_VERSION}</p>
         </div>
         """
-        send_email(subject, body, to_email=reg.get('email'))
+        sent, mail_err = send_email(subject, body, to_email=reg.get('email'))
+        if not sent:
+            email_warning = _mail_not_sent_note('approval', mail_err)
     except Exception as e:
         print(f"Approval email failed: {e}", flush=True)
+        email_warning = _mail_not_sent_note('approval', str(e))
     
-    return jsonify({'success': True})
+    return jsonify({'success': True, 'warning': email_warning} if email_warning else {'success': True})
 
 @app.route('/api/webeditor/registrations/deny', methods=['POST'])
 @admin_required
 def api_deny_registration():
     """Deny a pending registration"""
-    data = request.get_json()
-    username = data.get('username', '').strip()
+    data = request.get_json(silent=True) or {}
+    username = _json_str(data, 'username')
     
     pending = load_pending_registrations()
     reg = next((p for p in pending if p['username'] == username), None)
     
-    # Send denial email before removing
+    # Send denial email before removing. The denial stands either way; a failed mail is reported.
+    email_warning = ''
     if reg and reg.get('email'):
         try:
             theme = load_theme()
@@ -10808,15 +10907,18 @@ def api_deny_registration():
                 <p style="color: #999; font-size: 12px;">{theme['headerTitle']} · MediaMTX Config Editor {CURRENT_VERSION}</p>
             </div>
             """
-            send_email(subject, body, to_email=reg.get('email'))
+            sent, mail_err = send_email(subject, body, to_email=reg.get('email'))
+            if not sent:
+                email_warning = _mail_not_sent_note('denial', mail_err)
         except Exception as e:
             print(f"Denial email failed: {e}", flush=True)
+            email_warning = _mail_not_sent_note('denial', str(e))
     
     pending = [p for p in pending if p['username'] != username]
     save_pending_registrations(pending)
     
     print(f"✗ Denied registration: {username}", flush=True)
-    return jsonify({'success': True})
+    return jsonify({'success': True, 'warning': email_warning} if email_warning else {'success': True})
 
 @app.route('/api/webeditor/email/config', methods=['GET', 'POST'])
 @admin_required
@@ -10826,8 +10928,19 @@ def api_email_config():
         config = load_email_config()
         return jsonify({'config': config})
     
-    data = request.get_json()
+    data = request.get_json(silent=True) or {}
+    if 'method' not in data:
+        return jsonify({'success': False, 'error': 'Nothing was saved: the page did not send the email method. '
+                                                   'Reload the page and try again.'}), 400
     method = data.get('method', 'disabled')
+
+    if method == 'smtp':
+        if not _json_str(data, 'smtp_host'):
+            return jsonify({'success': False, 'error': 'Nothing was saved: enter the SMTP server name, then press Save again.'}), 400
+        port = _json_str(data, 'smtp_port') or '587'
+        if not port.isdigit() or not (0 < int(port) < 65536):
+            return jsonify({'success': False, 'error': 'Nothing was saved: the SMTP port must be a number such as 587 or 465.'}), 400
+        data['smtp_port'] = port  # a blank port is saved as the default 587, never as ''
     
     config = {
         'method': method,
@@ -11317,10 +11430,10 @@ def mtx_credential_error(username, password):
 @admin_required
 def api_add_mediamtx_user():
     """Add new MediaMTX authorized user with group name - uses direct YAML manipulation"""
-    data = request.get_json()
-    group_name = data.get('groupName', '').strip()
-    username = data.get('username', '').strip()
-    password = data.get('password', '').strip()
+    data = request.get_json(silent=True) or {}
+    group_name = _json_str(data, 'groupName')
+    username = _json_str(data, 'username')
+    password = _json_str(data, 'password')
     permissions = data.get('permissions', [])
 
     if not username:
@@ -11343,7 +11456,7 @@ def api_add_mediamtx_user():
     # Read current config to check for duplicates
     config = load_config()
     if not config:
-        return jsonify({'success': False, 'error': 'Failed to load config'}), 500
+        return jsonify({'success': False, 'error': CONFIG_LOAD_FAILED}), 500
     
     if 'authInternalUsers' not in config:
         config['authInternalUsers'] = []
@@ -11364,7 +11477,7 @@ def api_add_mediamtx_user():
     entry += [f"  - action: {perm}" for perm in permissions]
 
     if not insert_auth_user_entry(entry, group_name):
-        return jsonify({'success': False, 'error': 'Could not find the authInternalUsers list in mediamtx.yml'}), 500
+        return jsonify({'success': False, 'error': 'Nothing was saved: mediamtx.yml has no authInternalUsers list. Open Advanced YAML and check the file, or restore a backup in Service Control.'}), 500
 
     # Save group metadata
     if group_name:
@@ -11372,14 +11485,11 @@ def api_add_mediamtx_user():
         group_metadata[username] = group_name
         save_group_metadata(group_metadata)
     
-    # Restart MediaMTX
-    try:
-        mtx_restart_checked()
+    # Restart MediaMTX. The file is already written, so a failed restart is a warning.
+    warning = mtx_restart_warning()
+    if not warning:
         time.sleep(3)
-    except:
-        pass
-    
-    return jsonify({'success': True})
+    return jsonify({'success': True, 'warning': warning} if warning else {'success': True})
 
 def _is_hidden_teststream_viewer(u):
     return (u.get('user') == 'any' and not list(u.get('ips') or []) and not u.get('pass')
@@ -11433,12 +11543,12 @@ def _merge_permissions(old_perms, actions):
 @admin_required
 def api_update_mediamtx_user():
     """Update existing MediaMTX user - smarter than delete+recreate"""
-    data = request.get_json()
-    old_username = data.get('oldUsername', '').strip()
+    data = request.get_json(silent=True) or {}
+    old_username = _json_str(data, 'oldUsername')
     old_ips = data.get('oldIps', [])  # To identify which 'any' user we're editing
-    group_name = data.get('groupName', '').strip()
-    username = data.get('username', '').strip()
-    password = data.get('password', '').strip()
+    group_name = _json_str(data, 'groupName')
+    username = _json_str(data, 'username')
+    password = _json_str(data, 'password')
     permissions = data.get('permissions', [])
     
     if not username:
@@ -11462,6 +11572,8 @@ def api_update_mediamtx_user():
                 return jsonify({'success': False, 'error': 'Only one "Public" group is allowed. Please choose a different group name.'}), 400
     
     config = load_config()
+    if not config:
+        return jsonify({'success': False, 'error': CONFIG_LOAD_FAILED}), 500
     
     if 'authInternalUsers' not in config:
         return jsonify({'success': False, 'error': 'No users configured'}), 400
@@ -11491,26 +11603,26 @@ def api_update_mediamtx_user():
         save_group_metadata(group_metadata)
     
     if save_config(config):
-        # Restart MediaMTX to apply changes
-        try:
-            mtx_restart_checked()
+        # Restart MediaMTX to apply changes. The file is already written, so a failed
+        # restart is a warning ("saved, but ..."), not a quiet success.
+        warning = mtx_restart_warning()
+        if not warning:
             time.sleep(3)
-        except:
-            pass
-        return jsonify({'success': True})
+        return jsonify({'success': True, 'warning': warning} if warning else {'success': True})
     else:
-        return jsonify({'success': False, 'error': 'Failed to save config'}), 500
-        return jsonify({'success': False, 'error': 'Failed to save config'}), 500
+        return jsonify({'success': False, 'error': CONFIG_SAVE_FAILED}), 500
 
 @app.route('/api/mediamtx/users/revoke', methods=['POST'])
 @admin_required
 def api_revoke_mediamtx_user():
     """Revoke/delete MediaMTX authorized user"""
-    data = request.get_json()
-    username = data.get('username', '')
+    data = request.get_json(silent=True) or {}
+    username = _json_str(data, 'username')
     ips = data.get('ips', [])
     
     config = load_config()
+    if not config:
+        return jsonify({'success': False, 'error': CONFIG_LOAD_FAILED}), 500
     
     if 'authInternalUsers' not in config:
         return jsonify({'success': False, 'error': 'No users configured'}), 400
@@ -11534,15 +11646,14 @@ def api_revoke_mediamtx_user():
         save_group_metadata(group_metadata)
     
     if save_config(config):
-        # Restart MediaMTX to apply changes
-        try:
-            mtx_restart_checked()
+        # Restart MediaMTX to apply changes. The file is already written, so a failed
+        # restart is a warning ("saved, but ..."), not a quiet success.
+        warning = mtx_restart_warning()
+        if not warning:
             time.sleep(3)
-        except:
-            pass
-        return jsonify({'success': True})
+        return jsonify({'success': True, 'warning': warning} if warning else {'success': True})
     else:
-        return jsonify({'success': False, 'error': 'Failed to save config'}), 500
+        return jsonify({'success': False, 'error': CONFIG_SAVE_FAILED}), 500
 
 # The page shows each listener as a bare port. A line with no value (`rtspAddress:`) is None in YAML, and the
 # page template does `':' in config.rtspAddress`, which raised TypeError and turned the whole console into
@@ -11637,10 +11748,34 @@ def index():
         write_queue_sizes=WRITE_QUEUE_SIZES
     )
 
+CONSOLE_TABS = ('dashboard', 'basic', 'protocols', 'hls', 'advanced', 'service', 'account',
+                'firewall', 'logs', 'recordings', 'sources', 'streamkeys', 'streams',
+                'styling', 'test', 'users', 'versions', 'webusers')
+
+
+def clean_tab(value, default):
+    """The tab a form came from, as one of our own fixed names. Whatever else the browser
+    sent (a link, a path, markup) gives `default`, so a redirect never carries a user value."""
+    for known in CONSOLE_TABS:
+        if value == known:
+            return known
+    return default
+
+
+def flash_failure(what, err):
+    """One plain sentence for a failed form save: what did not happen, the reason, what to do.
+    Callers pass it through quote() because the text rides in the redirect URL; an unquoted
+    '&', '#', '%' or a newline in a Python error would cut the message or break the redirect."""
+    print(f'{what}: {err}', flush=True)  # the exact error goes to the log, the page gets plain words
+    if isinstance(err, SettingRefused):  # our own sentence that names the field (ops #1819): show it
+        return f'{what}: {str(err).strip().rstrip(".")}. Fix that value and press Save again.'
+    return f'{what}: {plain_reason(err)}. Try again. If it repeats, open Live Logs for the cause.'
+
+
 @app.route('/save_basic', methods=['POST'])
 @admin_required
 def save_basic():
-    tab = request.form.get('current_tab', 'basic')
+    tab = clean_tab(request.form.get('current_tab'), 'basic')
     
     try:
         # Create backup first
@@ -11657,17 +11792,18 @@ def save_basic():
         set_config_line('readTimeout:', f'readTimeout: {read_timeout}', required=True)
         set_config_line('writeTimeout:', f'writeTimeout: {write_timeout}', required=True)
         
-        return redirect(f'/?message=Basic settings saved successfully&message_type=success&tab={tab}')
+        return redirect(f'/?message={quote("Basic settings saved to mediamtx.yml. They apply after MediaMTX restarts: press Restart in Service Control.")}&message_type=success&tab={tab}')
     except ValueError as e:
-        return redirect(f'/?message={quote(str(e))}&message_type=danger&tab={tab}')
+        text = 'Basic settings were not saved. ' + str(e).rstrip('.') + '. Fix that value and press Save again.'
+        return redirect(f'/?message={quote(text)}&message_type=danger&tab={tab}')
     except Exception as e:
         print(f"ERROR saving basic settings: {e}", flush=True)
-        return redirect(f'/?message=Failed to save settings&message_type=danger&tab={tab}')
+        return redirect(f'/?message={quote(flash_failure("Basic settings were not saved", e))}&message_type=danger&tab={tab}')
 
 @app.route('/save_protocols', methods=['POST'])
 @admin_required
 def save_protocols():
-    tab = request.form.get('current_tab', 'protocols')
+    tab = clean_tab(request.form.get('current_tab'), 'protocols')
     
     try:
         # Create backup first
@@ -11706,7 +11842,7 @@ def save_protocols():
             config_value(webrtc_encryption, r'yes|no', 'WebRTC encryption')
         for label, raw in (('SRT Publish Passphrase', srt_publish), ('SRT Read Passphrase', srt_read)):
             if _CFG_CONTROL_CHARS.search(raw):
-                raise ValueError(f'{label} cannot contain line breaks or control characters')
+                raise SettingRefused(f'{label} cannot contain line breaks or control characters')
         
         # Validate RTSP encryption
         if rtsp_encryption in ['optional', 'strict']:
@@ -11820,7 +11956,9 @@ def save_protocols():
         fw_warning = firewall_warning(fw_apply(fw_changes))
 
         # Restart MediaMTX
-        mtx_restart_checked()
+        restart_warning = mtx_restart_warning()
+        if restart_warning:
+            return redirect(f'/?message={quote("Protocol settings " + restart_warning[0].lower() + restart_warning[1:] + (" " + fw_warning if fw_warning else ""))}&message_type=warning&tab={tab}')
         time.sleep(3)
         if fw_warning:
             return redirect(f'/?message={quote("Protocol settings saved and MediaMTX restarted. " + fw_warning)}&message_type=danger&tab={tab}')
@@ -11828,12 +11966,12 @@ def save_protocols():
         
     except Exception as e:
         print(f"ERROR saving protocols: {e}", flush=True)
-        return redirect(f'/?message=Failed to save settings: {str(e)}&message_type=danger&tab={tab}')
+        return redirect(f'/?message={quote(flash_failure("Protocol settings were not saved", e))}&message_type=danger&tab={tab}')
 
 @app.route('/save_hls', methods=['POST'])
 @admin_required
 def save_hls():
-    tab = request.form.get('current_tab', 'hls')
+    tab = clean_tab(request.form.get('current_tab'), 'hls')
     try:
         # The page posts every HLS field. A post with none of them is not this form: refuse it
         # instead of writing the built-in defaults over the box's values (ops #2060).
@@ -11902,13 +12040,15 @@ def save_hls():
             # No pathDefaults block yet: add one in front of `paths:`
             set_config_line(None, ['pathDefaults:', demux_line, ''], insert_before='paths:')
 
-        mtx_restart_checked()
+        restart_warning = mtx_restart_warning()
+        if restart_warning:
+            return redirect(f'/?message={quote("HLS settings " + restart_warning[0].lower() + restart_warning[1:])}&message_type=warning&tab={tab}')
         time.sleep(3)
         return redirect(f'/?message=HLS settings saved and MediaMTX restarted!&message_type=success&tab={tab}')
 
     except Exception as e:
         print(f"ERROR saving HLS settings: {e}", flush=True)
-        return redirect(f'/?message=Failed to save HLS settings: {str(e)}&message_type=danger&tab={tab}')
+        return redirect(f'/?message={quote(flash_failure("HLS settings were not saved", e))}&message_type=danger&tab={tab}')
 
 @app.route('/get_yaml')
 @login_required
@@ -11971,8 +12111,11 @@ def yaml_content_problem(parsed):
 @admin_required
 def save_yaml():
     yaml_content = request.form.get('yaml_content')
-    tab = request.form.get('current_tab', 'advanced')
-    
+    tab = clean_tab(request.form.get('current_tab'), 'advanced')
+
+    if yaml_content is None:
+        return redirect(f'/?message={quote("Nothing was saved: the page sent no YAML text. Reload the page and try again.")}&message_type=danger&tab={tab}')
+
     try:
         # Validate YAML. An empty box is not a config: refuse it before anything is written
         # (ops #2060: it used to write a 0-byte mediamtx.yml and say "saved successfully").
@@ -11981,22 +12124,33 @@ def save_yaml():
         problem = yaml_content_problem(parsed)
         if problem:
             return redirect(f'/?message={quote(problem + ". Nothing was saved, mediamtx.yml is unchanged")}&message_type=danger&tab={tab}')
+    except Exception as e:
+        return redirect(f'/?message={quote("Invalid YAML syntax: " + str(e)[:300] + " Nothing was saved. Fix the line named above and press Save again.")}&message_type=danger&tab={tab}')
 
+    if not isinstance(parsed, dict) or not parsed:
+        # An empty box (only comments, or a bare word) is valid YAML, but writing it would leave
+        # mediamtx.yml with no settings: MediaMTX would start on its defaults and lose every login
+        # and path (ops #1823).
+        return redirect(f'/?message={quote("Nothing was saved: the text has no settings in it. Saving it would remove every MediaMTX setting, including the logins. Reload the page to get the current file back.")}&message_type=danger&tab={tab}')
+
+    try:
         # Create backup
         backup_file = os.path.join(BACKUP_DIR, f'mediamtx.yml.{datetime.now().strftime("%Y%m%d_%H%M%S")}')
         subprocess.run(['cp', CONFIG_FILE, backup_file], check=True)
-        
+
         # Save new content (preserves all comments and formatting)
         with open(CONFIG_FILE, 'w') as f:
             f.write(yaml_content)
 
+        applies = ' It applies after MediaMTX restarts: press Restart in Service Control.'
         warnings = mediamtx_122_config_warnings(parsed)
         if warnings:
-            text = 'YAML saved, but ' + ' '.join(warnings)
+            text = 'YAML saved, but ' + ' '.join(warnings) + applies
             return redirect(f'/?message={quote(text)}&message_type=warning&tab={tab}')
-        return redirect(f'/?message=YAML saved successfully&message_type=success&tab={tab}')
+        return redirect(f'/?message={quote("YAML saved to mediamtx.yml." + applies)}&message_type=success&tab={tab}')
     except Exception as e:
-        return redirect(f'/?message=Invalid YAML syntax: {quote(str(e))}&message_type=danger&tab={tab}')
+        print(f"ERROR saving YAML: {e}", flush=True)
+        return redirect(f'/?message={quote(flash_failure("The YAML text is valid but was not saved", e))}&message_type=danger&tab={tab}')
 
 @app.route('/validate_yaml', methods=['POST'])
 @login_required
@@ -12020,36 +12174,42 @@ def validate_yaml():
 @app.route('/service/<action>', methods=['POST'])
 @admin_required
 def service_control(action):
-    tab = request.form.get('current_tab', 'service')
+    tab = clean_tab(request.form.get('current_tab'), 'service')
     try:
         if action in ['start', 'stop', 'restart']:
-            subprocess.run(['systemctl', action, SERVICE_NAME], check=True)
+            res = mtx_systemctl(action)
+            if res.returncode != 0:
+                err = res.stderr.decode('utf-8', 'replace').strip() if isinstance(res.stderr, bytes) else str(res.stderr or '')
+                print(f'systemctl {action} mediamtx failed: {err}', flush=True)
+                text = (f'Could not {action} MediaMTX: {plain_reason(err)}. '
+                        'Open Live Logs to see why, then try again.')
+                return redirect(f'/?message={quote(text)}&message_type=danger&tab={tab}')
             action_past = 'stopped' if action == 'stop' else (action + 'ed')
             return redirect(f'/?message=Service {action_past} successfully&message_type=success&tab={tab}')
         else:
             return redirect(f'/?message=Invalid action&message_type=danger&tab={tab}')
     except Exception as e:
-        return redirect(f'/?message=Failed to {action} service: {str(e)}&message_type=danger&tab={tab}')
+        return redirect(f'/?message={quote(flash_failure("Could not " + action + " MediaMTX", e))}&message_type=danger&tab={tab}')
 
 @app.route('/backup', methods=['POST'])
 @admin_required
 def create_backup():
-    tab = request.form.get('current_tab', 'service')
+    tab = clean_tab(request.form.get('current_tab'), 'service')
     try:
         backup_file = os.path.join(BACKUP_DIR, f'mediamtx.yml.{datetime.now().strftime("%Y%m%d_%H%M%S")}')
         subprocess.run(['cp', CONFIG_FILE, backup_file], check=True)
         return redirect(f'/?message=Backup created successfully&message_type=success&tab={tab}')
     except Exception as e:
-        return redirect(f'/?message=Failed to create backup: {str(e)}&message_type=danger&tab={tab}')
+        return redirect(f'/?message={quote(flash_failure("The backup was not made", e))}&message_type=danger&tab={tab}')
 
 @app.route('/restore/<backup_name>', methods=['POST'])
 @admin_required
 def restore_backup(backup_name):
-    tab = request.form.get('current_tab', 'service')
+    tab = clean_tab(request.form.get('current_tab'), 'service')
     try:
         backup_file = os.path.join(BACKUP_DIR, backup_name)
         if not os.path.exists(backup_file):
-            return redirect(f'/?message=Backup not found&message_type=danger&tab={tab}')
+            return redirect(f'/?message={quote("Backup not found. Reload the page and pick one from the list.")}&message_type=danger&tab={tab}')
         
         # Create a backup of current config before restoring
         current_backup = os.path.join(BACKUP_DIR, f'mediamtx.yml.pre_restore_{datetime.now().strftime("%Y%m%d_%H%M%S")}')
@@ -12059,11 +12219,13 @@ def restore_backup(backup_name):
         subprocess.run(['cp', backup_file, CONFIG_FILE], check=True)
         
         # Restart service
-        mtx_restart_checked()
+        restart_warning = mtx_restart_warning()
+        if restart_warning:
+            return redirect(f'/?message={quote("Backup restored to mediamtx.yml, but MediaMTX did not restart" + restart_warning.split("did not restart", 1)[1])}&message_type=warning&tab={tab}')
         
         return redirect(f'/?message=Backup restored and service restarted&message_type=success&tab={tab}')
     except Exception as e:
-        return redirect(f'/?message=Failed to restore backup: {str(e)}&message_type=danger')
+        return redirect(f'/?message={quote(flash_failure("The backup was not restored", e))}&message_type=danger&tab={tab}')
 
 @app.route('/stream_logs')
 @login_required
@@ -13201,8 +13363,8 @@ def toggle_public_access():
                 del group_metadata['any']
                 save_group_metadata(group_metadata)
             
-            mtx_restart_checked()
-            return jsonify({'success': True, 'enabled': False, 'message': 'Public access disabled'})
+            restart_warning = mtx_restart_warning()
+            return jsonify(with_warning({'success': True, 'enabled': False, 'message': 'Public access disabled'}, restart_warning))
             
         else:
             # ENABLE: Add PUBLIC user at the end of authInternalUsers
@@ -13216,8 +13378,8 @@ def toggle_public_access():
             group_metadata['any'] = 'PUBLIC'
             save_group_metadata(group_metadata)
             
-            mtx_restart_checked()
-            return jsonify({'success': True, 'enabled': True, 'message': 'Public access enabled'})
+            restart_warning = mtx_restart_warning()
+            return jsonify(with_warning({'success': True, 'enabled': True, 'message': 'Public access enabled'}, restart_warning))
             
     except Exception as e:
         print(f"ERROR in toggle_public_access: {e}", flush=True)
@@ -13259,7 +13421,7 @@ def toggle_teststream_viewer():
         
         # Handle failed config load
         if config is None:
-            return jsonify({'success': False, 'error': 'Failed to load config, try again'}), 500
+            return jsonify({'success': False, 'error': CONFIG_LOAD_FAILED}), 500
         
         users = config.get('authInternalUsers', [])
         
@@ -13288,9 +13450,9 @@ def toggle_teststream_viewer():
                         any(p.get('path') == 'teststream' for p in u.get('permissions', [])))]
             
             save_config(config)
-            mtx_restart_checked()
+            restart_warning = mtx_restart_warning()
             
-            return jsonify({'success': True, 'enabled': False, 'message': 'Test stream viewer disabled'})
+            return jsonify(with_warning({'success': True, 'enabled': False, 'message': 'Test stream viewer disabled'}, restart_warning))
         else:
             # Add teststream viewer (hidden from UI)
             new_user = {
@@ -13310,9 +13472,9 @@ def toggle_teststream_viewer():
             # Don't add to group_names.json - keep it hidden!
             
             save_config(config)
-            mtx_restart_checked()
+            restart_warning = mtx_restart_warning()
             
-            return jsonify({'success': True, 'enabled': True, 'message': 'Test stream viewer enabled'})
+            return jsonify(with_warning({'success': True, 'enabled': True, 'message': 'Test stream viewer enabled'}, restart_warning))
             
     except Exception as e:
         return jsonify({'success': False, 'error': str(e)}), 500
@@ -13361,7 +13523,7 @@ def toggle_srt_passphrase():
     """Toggle SRT passphrase on/off for testing"""
     import time
     try:
-        data = request.get_json()
+        data = request.get_json(silent=True) or {}
         enabled = data.get('enabled', False)
         
         print(f"DEBUG: SRT toggle - enabled={enabled}", flush=True)
@@ -13383,7 +13545,7 @@ def toggle_srt_passphrase():
                     raise
         
         if config is None:
-            return jsonify({'success': False, 'error': 'Failed to load config after retries'}), 500
+            return jsonify({'success': False, 'error': CONFIG_LOAD_FAILED}), 500
         
         if 'pathDefaults' not in config:
             config['pathDefaults'] = {}
@@ -13425,11 +13587,11 @@ def toggle_srt_passphrase():
         print(f"DEBUG: pathDefaults after: {log_safe_path_defaults(config)}", flush=True)
         
         if not save_config(config):
-            return jsonify({'success': False, 'error': 'Failed to save config'}), 500
+            return jsonify({'success': False, 'error': CONFIG_SAVE_FAILED}), 500
             
-        mtx_restart_checked()
+        restart_warning = mtx_restart_warning()
         
-        return jsonify({'success': True, 'enabled': enabled, 'message': message})
+        return jsonify(with_warning({'success': True, 'enabled': enabled, 'message': message}, restart_warning))
             
     except Exception as e:
         print(f"ERROR in toggle_srt_passphrase: {e}", flush=True)
@@ -13517,13 +13679,14 @@ def toggle_protocol():
                           for port, proto in protocol_ports.get(protocol, [])]
         fw_warning = firewall_warning(fw_apply(fw_changes))
 
-        mtx_restart_checked()
-        time.sleep(3)
+        restart_warning = mtx_restart_warning()
+        if not restart_warning:
+            time.sleep(3)
         
         message = f'{protocol.upper()} {"enabled" if enabled else "disabled"}'
         if fw_warning:
             message += '\n\n' + fw_warning
-        return jsonify({'success': True, 'enabled': enabled, 'message': message, 'firewall_warning': fw_warning})
+        return jsonify(with_warning({'success': True, 'enabled': enabled, 'message': message, 'firewall_warning': fw_warning}, restart_warning))
             
     except Exception as e:
         return jsonify({'success': False, 'error': str(e)}), 500
@@ -13533,41 +13696,48 @@ def toggle_protocol():
 
 RECORDINGS_DIR = '/opt/mediamtx-webeditor/recordings'
 
+def _read_recording_settings():
+    """Read auto-record on/off and the keep-for value straight from mediamtx.yml
+    (never a ruamel round-trip, which would reflow the file)."""
+    # Read directly from file to avoid ruamel.yaml issues
+    with open(CONFIG_FILE, 'r') as f:
+        lines = f.readlines()
+
+    enabled = False
+    retention = '168h'
+
+    # Find pathDefaults section
+    in_path_defaults = False
+    for line in lines:
+        if 'pathDefaults:' in line:
+            in_path_defaults = True
+            continue
+
+        if in_path_defaults:
+            # Exit if we hit another top-level section
+            if line.strip() and not line.startswith(' ') and not line.startswith('\t'):
+                break
+
+            if 'record:' in line:
+                enabled = 'yes' in line.lower()
+            elif 'recordDeleteAfter:' in line:
+                parts = line.split(':', 1)
+                if len(parts) > 1:
+                    retention = parts[1].strip()
+    return {'enabled': enabled, 'retention': retention}
+
+
 @app.route('/api/recordings/settings')
 @login_required
 def get_recording_settings():
     """Get current recording settings from MediaMTX config"""
     try:
-        # Read directly from file to avoid ruamel.yaml issues
-        with open(CONFIG_FILE, 'r') as f:
-            lines = f.readlines()
-        
-        enabled = False
-        retention = '168h'
-        
-        # Find pathDefaults section
-        in_path_defaults = False
-        for line in lines:
-            if 'pathDefaults:' in line:
-                in_path_defaults = True
-                continue
-            
-            if in_path_defaults:
-                # Exit if we hit another top-level section
-                if line.strip() and not line.startswith(' ') and not line.startswith('\t'):
-                    break
-                
-                if 'record:' in line:
-                    enabled = 'yes' in line.lower()
-                elif 'recordDeleteAfter:' in line:
-                    parts = line.split(':', 1)
-                    if len(parts) > 1:
-                        retention = parts[1].strip()
-        
-        return jsonify({'enabled': enabled, 'retention': retention})
+        return jsonify(_read_recording_settings())
     except Exception as e:
         print(f"Error reading recording settings: {e}")
-        return jsonify({'enabled': False, 'retention': '168h'})
+        return jsonify({'enabled': False, 'retention': '168h',
+                        'error': 'Could not read the recording settings from mediamtx.yml. '
+                                 'What this page shows may be wrong. Reload the page; if it stays, open Advanced YAML.'})
 
 def _set_path_defaults_keys(text, updates):
     """Update-or-insert scalar keys inside the top-level `pathDefaults:` block.
@@ -13664,7 +13834,10 @@ def save_recording_settings():
     """Save recording settings to MediaMTX config by editing the file's lines directly
     (never a ruamel round-trip, which would reflow the config and drop its comments)."""
     try:
-        data = request.get_json()
+        data = request.get_json(silent=True) or {}
+        if 'enabled' not in data:
+            return jsonify({'success': False, 'error': 'Nothing was saved: the page did not send the Auto-Record setting. '
+                                                       'Reload the page and try again.'}), 400
         enabled = data.get('enabled', False)
         retention = data.get('retention', '168h')
         if not isinstance(retention, str) or not retention.strip():
@@ -13713,12 +13886,20 @@ def save_recording_settings():
             with open(CONFIG_FILE, 'w') as f:
                 f.write(updated)
 
-        # Restart MediaMTX to apply changes
-        mtx_restart_checked()
-        
-        return jsonify({'success': True})
+        # Restart MediaMTX to apply changes. The file is already written, so a failed
+        # restart is a warning ("saved, but ..."), not a failed save.
+        warning = mtx_restart_warning()
+
+        # Read the value back from the file so the page can print what is really saved.
+        saved = _read_recording_settings()
+        reply = {'success': True, 'enabled': saved['enabled'], 'retention': saved['retention'],
+                 'restarted': not warning}
+        if warning:
+            reply['warning'] = warning
+        return jsonify(reply)
     except Exception as e:
-        return jsonify({'success': False, 'error': str(e)}), 500
+        print(f'ERROR saving recording settings: {e}', flush=True)
+        return jsonify({'success': False, 'error': 'Recording settings were not saved: ' + plain_reason(e) + '. Try again. If it repeats, open Live Logs for the cause.'}), 500
 
 
 @app.route('/api/recordings/disk-usage')
@@ -14843,7 +15024,7 @@ def rollback_webeditor():
     try:
         import shutil
         
-        data = request.get_json()
+        data = request.get_json(silent=True) or {}
         filename = data.get('filename', '')
         
         webeditor_dir = '/opt/mediamtx-webeditor'
@@ -15098,7 +15279,7 @@ def get_firewall_rules():
 def add_firewall_rule():
     """Add a UFW rule"""
     try:
-        data = request.get_json()
+        data = request.get_json(silent=True) or {}
         port = data.get('port')
         protocol = data.get('protocol', 'tcp')
         
@@ -15121,7 +15302,7 @@ def add_firewall_rule():
 def remove_firewall_rule():
     """Remove a UFW rule"""
     try:
-        data = request.get_json()
+        data = request.get_json(silent=True) or {}
         rule = data.get('rule', '')
         
         if not rule or '/' not in rule:
@@ -15465,6 +15646,29 @@ def mtx_restart_checked(timeout=25):
         err = res.stderr.decode('utf-8', 'replace').strip() if isinstance(res.stderr, bytes) else str(res.stderr or '')
         raise RuntimeError(f'Failed to restart MediaMTX: {err[:200] or "unknown error"}')
     return res
+
+
+def mtx_restart_warning():
+    """Restart MediaMTX after a save that already wrote its file. Returns '' when it
+    restarted, or one plain sentence (what happened and what to do) when it did not, so
+    the save can say 'saved, but ...' instead of looking like a failed save or a quiet pass."""
+    try:
+        mtx_restart_checked()
+        return ''
+    except Exception as e:
+        print(f'MediaMTX restart failed after a save: {e}', flush=True)
+        return ('Saved to mediamtx.yml, but MediaMTX did not restart (' + plain_reason(e) +
+                '). Open Service Control and press Restart. Live Logs shows why. If it fails again, restore a backup there.')
+
+
+def with_warning(payload, *warnings):
+    """payload plus a 'warning' key holding every non-empty warning, in one string, when there is one.
+    A warning must read as a whole sentence on its own ('Saved, but ...'): the page shows it instead of the
+    plain 'saved' message."""
+    text = ' '.join(w for w in warnings if w)
+    if text:
+        payload = dict(payload, warning=text)
+    return payload
 
 
 def mtx_selinux_relabel(path):
@@ -16785,7 +16989,7 @@ def get_theme_settings():
 def save_theme_settings():
     """Save theme settings"""
     try:
-        data = request.get_json()
+        data = request.get_json(silent=True) or {}
         if not data:
             return jsonify({'success': False, 'error': 'No data provided'}), 400
         
@@ -17323,7 +17527,7 @@ def api_netbird_status():
 def api_netbird_connect():
     """Install netbird if missing, then join the aggregator's self-hosted mesh."""
     import shutil
-    data = request.get_json() or {}
+    data = request.get_json(silent=True) or {}
     key = (data.get('setupKey') or '').strip()
     mgmt = (data.get('managementUrl') or '').strip()
     if not key:
@@ -17356,10 +17560,14 @@ def api_netbird_connect():
 @admin_required
 def api_netbird_disconnect():
     try:
-        subprocess.run(['sudo', 'netbird', 'down'], capture_output=True, text=True, timeout=30)
+        r = subprocess.run(['sudo', 'netbird', 'down'], capture_output=True, text=True, timeout=30)
+        if r.returncode != 0:
+            print(f'netbird down failed: {r.stderr or r.stdout}', flush=True)
+            return jsonify({'success': False, 'error': 'Netbird did not disconnect: ' + plain_reason(r.stderr or r.stdout) + '. Check that Netbird is installed and running, then try again.'}), 500
         return jsonify({'success': True, **netbird_status()})
     except Exception as e:
-        return jsonify({'success': False, 'error': str(e)}), 500
+        print(f'ERROR disconnecting Netbird: {e}', flush=True)
+        return jsonify({'success': False, 'error': 'Netbird did not disconnect: ' + plain_reason(e) + '. Check that Netbird is installed and running, then try again.'}), 500
 
 @app.route('/api/external-sources')
 @login_required
@@ -17416,9 +17624,9 @@ def api_list_external_sources():
 def api_add_external_source():
     """Add an external source path to mediamtx.yml"""
     try:
-        data = request.get_json()
-        name = data.get('name', '').strip()
-        source_url = data.get('sourceUrl', '').strip()
+        data = request.get_json(silent=True) or {}
+        name = _json_str(data, 'name')
+        source_url = _json_str(data, 'sourceUrl')
         on_demand = data.get('onDemand', False)
         klv, klv_err = parse_klv_opts(data)
         if klv_err:
@@ -17516,10 +17724,12 @@ def api_add_external_source():
         save_external_sources_metadata(sources_metadata)
 
         # Restart MediaMTX
-        mtx_restart_checked()
-        time.sleep(3)
+        restart_warning = mtx_restart_warning()
+        if not restart_warning:
+            time.sleep(3)
 
-        return jsonify({'success': True, 'warning': fw_warning})
+        return jsonify({'success': True, 'warning': ' '.join(w for w in (
+            restart_warning, ('External source saved, but the firewall was not updated. ' + fw_warning) if fw_warning else '') if w)})
     except Exception as e:
         print(f"ERROR adding external source: {e}", flush=True)
         return jsonify({'success': False, 'error': str(e)}), 500
@@ -17529,8 +17739,8 @@ def api_add_external_source():
 def api_delete_external_source():
     """Delete an external source path from mediamtx.yml"""
     try:
-        data = request.get_json()
-        name = data.get('name', '').strip()
+        data = request.get_json(silent=True) or {}
+        name = _json_str(data, 'name')
         
         if not name:
             return jsonify({'success': False, 'error': 'Source name is required'}), 400
@@ -17602,10 +17812,11 @@ def api_delete_external_source():
             set_udp_firewall(udp_port, allow=False)
         
         # Restart MediaMTX
-        mtx_restart_checked()
-        time.sleep(3)
+        restart_warning = mtx_restart_warning()
+        if not restart_warning:
+            time.sleep(3)
         
-        return jsonify({'success': True})
+        return jsonify(with_warning({'success': True}, restart_warning))
     except Exception as e:
         print(f"ERROR deleting external source: {e}", flush=True)
         return jsonify({'success': False, 'error': str(e)}), 500
@@ -17615,8 +17826,8 @@ def api_delete_external_source():
 def api_toggle_external_source():
     """Enable or disable an external source (removes/adds path from YAML without deleting metadata)"""
     try:
-        data = request.get_json()
-        name = data.get('name', '').strip()
+        data = request.get_json(silent=True) or {}
+        name = _json_str(data, 'name')
         
         if not name:
             return jsonify({'success': False, 'error': 'Source name is required'}), 400
@@ -17713,11 +17924,12 @@ def api_toggle_external_source():
             save_external_sources_metadata(sources_metadata)
         
         # Restart MediaMTX
-        mtx_restart_checked()
-        time.sleep(3)
+        restart_warning = mtx_restart_warning()
+        if not restart_warning:
+            time.sleep(3)
         
         new_state = not currently_enabled
-        return jsonify({'success': True, 'enabled': new_state})
+        return jsonify(with_warning({'success': True, 'enabled': new_state}, restart_warning))
     except Exception as e:
         print(f"ERROR toggling external source: {e}", flush=True)
         return jsonify({'success': False, 'error': str(e)}), 500
@@ -17727,8 +17939,8 @@ def api_toggle_external_source():
 def api_switch_srt_mode():
     """Switch an SRT external source between caller and listener mode"""
     try:
-        data = request.get_json()
-        name = data.get('name', '').strip()
+        data = request.get_json(silent=True) or {}
+        name = _json_str(data, 'name')
         
         if not name:
             return jsonify({'success': False, 'error': 'Source name is required'}), 400
@@ -17754,6 +17966,7 @@ def api_switch_srt_mode():
         save_external_sources_metadata(sources_metadata)
         
         # Update YAML if source is enabled
+        restart_warning = ''
         if sources_metadata[name].get('enabled', True):
             # Create backup
             backup_file = os.path.join(BACKUP_DIR, f'mediamtx.yml.{datetime.now().strftime("%Y%m%d_%H%M%S")}')
@@ -17769,10 +17982,11 @@ def api_switch_srt_mode():
                 f.write(content)
             
             # Restart MediaMTX
-            mtx_restart_checked()
-            time.sleep(3)
+            restart_warning = mtx_restart_warning()
+            if not restart_warning:
+                time.sleep(3)
         
-        return jsonify({'success': True, 'mode': new_mode})
+        return jsonify(with_warning({'success': True, 'mode': new_mode}, restart_warning))
     except Exception as e:
         print(f"ERROR switching SRT mode: {e}", flush=True)
         return jsonify({'success': False, 'error': str(e)}), 500
@@ -17782,9 +17996,9 @@ def api_switch_srt_mode():
 def api_edit_external_source():
     """Edit an existing external source - updates URL in both metadata and YAML"""
     try:
-        data = request.get_json()
-        name = data.get('name', '').strip()
-        new_source_url = data.get('sourceUrl', '').strip()
+        data = request.get_json(silent=True) or {}
+        name = _json_str(data, 'name')
+        new_source_url = _json_str(data, 'sourceUrl')
         on_demand = data.get('onDemand', False)
         klv, klv_err = parse_klv_opts(data)
         if klv_err:
@@ -17872,11 +18086,14 @@ def api_edit_external_source():
             set_udp_firewall(old_port, allow=False)
 
         # Restart MediaMTX if enabled
+        restart_warning = ''
         if is_enabled:
-            mtx_restart_checked()
-            time.sleep(3)
+            restart_warning = mtx_restart_warning()
+            if not restart_warning:
+                time.sleep(3)
         
-        return jsonify({'success': True, 'warning': fw_warning})
+        return jsonify({'success': True, 'warning': ' '.join(w for w in (
+            restart_warning, ('External source saved, but the firewall was not updated. ' + fw_warning) if fw_warning else '') if w)})
     except Exception as e:
         print(f"ERROR editing external source: {e}", flush=True)
         return jsonify({'success': False, 'error': str(e)}), 500
@@ -17943,7 +18160,7 @@ def api_ku_band_simulator_on_for_source():
     """Set SOURCE_IP from source URL (resolve host to IP), write ku_band_simulator.conf, then run simulator ON.
     JSON: { "sourceUrl": "srt://host:8890?...", "interface": "eth0" } (interface optional; auto-detect if eth0 missing)."""
     try:
-        data = request.get_json() or {}
+        data = request.get_json(silent=True) or {}
         source_url = (data.get('sourceUrl') or '').strip()
         interface = (data.get('interface') or '').strip() or 'eth0'
         if not valid_simulator_interface(interface):
@@ -18185,9 +18402,9 @@ def api_share_mode_get():
 def api_share_mode_set():
     """Set share mode for a stream (admin only)."""
     if session.get('role') != 'admin':
-        return jsonify({'error': 'Unauthorized'}), 403
+        return jsonify({'ok': False, 'error': 'Only an admin can change link sharing. Sign in with an admin account and try again.'}), 403
     try:
-        data = request.get_json() or {}
+        data = request.get_json(silent=True) or {}
         stream = (data.get('stream') or '').strip()
         mode = (data.get('mode') or 'private').strip().lower()
         if not stream:
@@ -18298,7 +18515,7 @@ def api_playback_mode_get():
 def api_playback_mode_set():
     """Set the player preference (admin only)."""
     try:
-        data = request.get_json() or {}
+        data = request.get_json(silent=True) or {}
         mode = (data.get('mode') or '').strip().lower()
         if mode not in ('auto', 'hls', 'webrtc'):
             return jsonify({'error': 'Mode must be auto, hls or webrtc'}), 400
@@ -18339,7 +18556,7 @@ def api_share_links_generate():
     if session.get('role') not in ('admin', 'viewer'):
         return jsonify({'error': 'Unauthorized'}), 403
     try:
-        data = request.get_json() or {}
+        data = request.get_json(silent=True) or {}
         stream = (data.get('stream') or '').strip()
         if not stream:
             return jsonify({'error': 'Stream name required'}), 400
@@ -18387,7 +18604,7 @@ def api_share_links_generate():
 def api_share_links_revoke():
     """Revoke a share link (admin only)."""
     try:
-        data = request.get_json() or {}
+        data = request.get_json(silent=True) or {}
         token = (data.get('token') or '').strip()
         if not token:
             return jsonify({'error': 'Token required'}), 400
