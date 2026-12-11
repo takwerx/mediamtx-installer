@@ -12629,6 +12629,22 @@ def srt_passphrase_args(passphrase):
     version, and no URL rules apply. Put these arguments before the output URL."""
     return ['-passphrase', passphrase] if passphrase else []
 
+def log_safe_command(cmd):
+    """A copy of an ffmpeg command for the log: the value after -passphrase is replaced with ****."""
+    out = list(cmd)
+    for i, arg in enumerate(out[:-1]):
+        if arg == '-passphrase':
+            out[i + 1] = '****'
+    return out
+
+def log_safe_path_defaults(config):
+    """pathDefaults for the log: every passphrase, password and user value is replaced with ****."""
+    safe = {}
+    for key, value in ((config or {}).get('pathDefaults') or {}).items():
+        hidden = re.search(r'pass|user|secret|key', str(key), re.IGNORECASE) and value not in ('', None)
+        safe[key] = '****' if hidden else value
+    return safe
+
 @app.route('/api/test/stream/start/<filename>', methods=['POST'])
 @login_required
 def start_test_stream(filename):
@@ -13534,7 +13550,7 @@ def toggle_srt_passphrase():
         if 'pathDefaults' not in config:
             config['pathDefaults'] = {}
         
-        print(f"DEBUG: pathDefaults before: {config.get('pathDefaults', {})}", flush=True)
+        print(f"DEBUG: pathDefaults before: {log_safe_path_defaults(config)}", flush=True)
         
         if enabled:
             # TURNING ON = DISABLE passphrases for testing
@@ -13544,7 +13560,8 @@ def toggle_srt_passphrase():
             
             if pub or read:
                 save_srt_passphrase_backup(pub, read)
-                print(f"DEBUG: Backed up passphrases - Publish: {pub}, Read: {read}", flush=True)
+                print(f"DEBUG: Backed up passphrases - Publish: {'set' if pub else 'empty'}, "
+                      f"Read: {'set' if read else 'empty'}", flush=True)
             
             # Remove passphrases from config
             config['pathDefaults'].pop('srtPublishPassphrase', None)
@@ -13567,7 +13584,7 @@ def toggle_srt_passphrase():
             else:
                 message = 'No passphrases to restore'
         
-        print(f"DEBUG: pathDefaults after: {config.get('pathDefaults', {})}", flush=True)
+        print(f"DEBUG: pathDefaults after: {log_safe_path_defaults(config)}", flush=True)
         
         if not save_config(config):
             return jsonify({'success': False, 'error': CONFIG_SAVE_FAILED}), 500
@@ -14083,24 +14100,54 @@ def delete_recording(filename):
     except Exception as e:
         return jsonify({'success': False, 'error': str(e)}), 500
 
+# A playback session id is the uuid4 text play_recording makes; the files of a session are the
+# playlist and the segments ffmpeg writes next to it (index.m3u8, index0.ts, index1.ts, ...).
+HLS_SESSION_ID_RE = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}')
+HLS_SESSION_STEM_RE = re.compile(r'[A-Za-z0-9_-]+')
+
+def hls_session_file_ok(name):
+    """True for a plain playlist or segment name: letters, digits, _ and - plus .m3u8 or .ts."""
+    stem, ext = os.path.splitext(name)
+    return ext in ('.m3u8', '.ts') and 0 < len(stem) <= 64 and HLS_SESSION_STEM_RE.fullmatch(stem) is not None
+
+def find_recording(filename):
+    """Full path of the recording with this exact file name under RECORDINGS_DIR, or None."""
+    for root, dirs, files in os.walk(RECORDINGS_DIR):
+        if filename in files:
+            return os.path.join(root, filename)
+    return None
+
+def js_string(value):
+    """A JavaScript string literal that is safe inside an inline <script> block."""
+    # json.dumps writes every non-ASCII character as a u-escape; < > & are written the same way here,
+    # so the text can never end the <script> block or start a tag.
+    return json.dumps(str(value)).replace('<', '\\u003c').replace('>', '\\u003e').replace('&', '\\u0026')
+
 @app.route('/api/recordings/play/<filename>')
 @login_required
 def play_recording(filename):
     """Serve HLS.js player with on-the-fly HLS generation"""
     try:
+        # Only a recording that is on disk gets a player page
+        if not find_recording(filename):
+            return "Recording not found", 404
+        
         # Generate unique session ID for temp files
         import uuid
+        from html import escape as html_escape
         session_id = str(uuid.uuid4())
         
-        # Build HLS stream URL
-        hls_url = f"/api/recordings/hls/{session_id}/{filename}/index.m3u8"
+        # Build HLS stream URL (the name is URL-quoted, then written as a JS string)
+        hls_url = f"/api/recordings/hls/{session_id}/{quote(filename, safe='')}/index.m3u8"
+        page_title = html_escape(filename, quote=True)
+        video_src_js = js_string(hls_url)
         
         # Serve HLS.js player (same as live streams!)
         player_html = f'''
 <!DOCTYPE html>
 <html>
 <head>
-    <title>{filename}</title>
+    <title>{page_title}</title>
     <script src="/static/hls.min.js"></script>
     <style>
         body {{
@@ -14124,7 +14171,7 @@ def play_recording(filename):
     <video id="video" controls></video>
     <script>
         var video = document.getElementById('video');
-        var videoSrc = '{hls_url}';
+        var videoSrc = {video_src_js};
         
         if (Hls.isSupported()) {{
             var hls = new Hls({{
@@ -14162,20 +14209,30 @@ def serve_hls_recording(session_id, filename, hls_file):
     try:
         import tempfile
         import threading
+        import stat as stat_mod
+        import uuid
+        from flask import send_from_directory
+        
+        # The session id and the file name must have the shapes this editor makes
+        if not HLS_SESSION_ID_RE.fullmatch(session_id) or not hls_session_file_ok(hls_file):
+            return "File not found", 404
+        session_id = str(uuid.UUID(session_id))
         
         # Find source recording
-        source_path = None
-        for root, dirs, files in os.walk(RECORDINGS_DIR):
-            if filename in files:
-                source_path = os.path.join(root, filename)
-                break
+        source_path = find_recording(filename)
         
         if not source_path:
             return "Recording not found", 404
         
-        # Create temp directory for this session
-        temp_dir = os.path.join(tempfile.gettempdir(), f"mediamtx_hls_{session_id}")
-        os.makedirs(temp_dir, exist_ok=True)
+        # Create temp directory for this session (ours only, and a real folder, not a link)
+        temp_root = os.path.realpath(tempfile.gettempdir())
+        temp_dir = os.path.normpath(os.path.join(temp_root, f"mediamtx_hls_{session_id}"))
+        if not temp_dir.startswith(temp_root + os.sep):
+            return "File not found", 404
+        os.makedirs(temp_dir, mode=0o700, exist_ok=True)
+        temp_stat = os.lstat(temp_dir)
+        if not stat_mod.S_ISDIR(temp_stat.st_mode) or temp_stat.st_uid != os.geteuid():
+            return "File not found", 404
         
         playlist_path = os.path.join(temp_dir, "index.m3u8")
         
@@ -14203,22 +14260,33 @@ def serve_hls_recording(session_id, filename, hls_file):
                     break
                 time.sleep(0.1)
         
-        # Serve the requested HLS file
-        requested_file = os.path.join(temp_dir, hls_file)
+        # Serve the requested HLS file: it must be one of the files in the session folder.
+        # The name that is used from here on comes from the folder listing, not from the URL.
+        def session_file():
+            for entry in os.listdir(temp_dir):
+                if entry == hls_file:
+                    return entry
+            return None
         
-        if not os.path.exists(requested_file):
+        entry = session_file()
+        if not entry:
             # Wait a bit for segment to be generated
             import time
             for _ in range(30):
-                if os.path.exists(requested_file):
+                entry = session_file()
+                if entry:
                     break
                 time.sleep(0.1)
         
-        if os.path.exists(requested_file):
-            if hls_file.endswith('.m3u8'):
-                return send_file(requested_file, mimetype='application/vnd.apple.mpegurl')
+        if entry:
+            # A real file only (no link that points out of the session folder)
+            entry_path = os.path.join(temp_dir, entry)
+            if os.path.islink(entry_path) or not os.path.isfile(entry_path):
+                return "File not found", 404
+            if entry.endswith('.m3u8'):
+                return send_from_directory(temp_dir, entry, mimetype='application/vnd.apple.mpegurl')
             else:
-                return send_file(requested_file, mimetype='video/mp2t')
+                return send_from_directory(temp_dir, entry, mimetype='video/mp2t')
         
         return "File not ready", 404
     except Exception as e:
@@ -16147,7 +16215,7 @@ def test_mediamtx_upgrade():
             srt_url
         ]
         
-        print(f"UPGRADE TEST: Starting test stream: {' '.join(cmd)}", flush=True)
+        print(f"UPGRADE TEST: Starting test stream: {' '.join(log_safe_command(cmd))}", flush=True)
         test_proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         
         # Wait for stream to register with retry
