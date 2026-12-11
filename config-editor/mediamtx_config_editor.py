@@ -13922,7 +13922,12 @@ def delete_recording(filename):
 # A playback session id is the uuid4 text play_recording makes; the files of a session are the
 # playlist and the segments ffmpeg writes next to it (index.m3u8, index0.ts, index1.ts, ...).
 HLS_SESSION_ID_RE = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}')
-HLS_SESSION_FILE_RE = re.compile(r'[A-Za-z0-9_-][A-Za-z0-9_.-]*\.(?:m3u8|ts)')
+HLS_SESSION_STEM_RE = re.compile(r'[A-Za-z0-9_-]+')
+
+def hls_session_file_ok(name):
+    """True for a plain playlist or segment name: letters, digits, _ and - plus .m3u8 or .ts."""
+    stem, ext = os.path.splitext(name)
+    return ext in ('.m3u8', '.ts') and 0 < len(stem) <= 64 and HLS_SESSION_STEM_RE.fullmatch(stem) is not None
 
 def find_recording(filename):
     """Full path of the recording with this exact file name under RECORDINGS_DIR, or None."""
@@ -14024,11 +14029,13 @@ def serve_hls_recording(session_id, filename, hls_file):
         import tempfile
         import threading
         import stat as stat_mod
+        import uuid
         from flask import send_from_directory
         
         # The session id and the file name must have the shapes this editor makes
-        if not HLS_SESSION_ID_RE.fullmatch(session_id) or not HLS_SESSION_FILE_RE.fullmatch(hls_file):
+        if not HLS_SESSION_ID_RE.fullmatch(session_id) or not hls_session_file_ok(hls_file):
             return "File not found", 404
+        session_id = str(uuid.UUID(session_id))
         
         # Find source recording
         source_path = find_recording(filename)
@@ -14037,7 +14044,10 @@ def serve_hls_recording(session_id, filename, hls_file):
             return "Recording not found", 404
         
         # Create temp directory for this session (ours only, and a real folder, not a link)
-        temp_dir = os.path.join(tempfile.gettempdir(), f"mediamtx_hls_{session_id}")
+        temp_root = os.path.realpath(tempfile.gettempdir())
+        temp_dir = os.path.normpath(os.path.join(temp_root, f"mediamtx_hls_{session_id}"))
+        if not temp_dir.startswith(temp_root + os.sep):
+            return "File not found", 404
         os.makedirs(temp_dir, mode=0o700, exist_ok=True)
         temp_stat = os.lstat(temp_dir)
         if not stat_mod.S_ISDIR(temp_stat.st_mode) or temp_stat.st_uid != os.geteuid():
@@ -14069,26 +14079,33 @@ def serve_hls_recording(session_id, filename, hls_file):
                     break
                 time.sleep(0.1)
         
-        # Serve the requested HLS file
-        requested_file = os.path.join(temp_dir, hls_file)
+        # Serve the requested HLS file: it must be one of the files in the session folder.
+        # The name that is used from here on comes from the folder listing, not from the URL.
+        def session_file():
+            for entry in os.listdir(temp_dir):
+                if entry == hls_file:
+                    return entry
+            return None
         
-        if not os.path.exists(requested_file):
+        entry = session_file()
+        if not entry:
             # Wait a bit for segment to be generated
             import time
             for _ in range(30):
-                if os.path.exists(requested_file):
+                entry = session_file()
+                if entry:
                     break
                 time.sleep(0.1)
         
-        if os.path.isfile(requested_file):
-            # The file must really be inside the session folder (no link that points out of it)
-            real_dir = os.path.realpath(temp_dir)
-            if os.path.dirname(os.path.realpath(requested_file)) != real_dir:
+        if entry:
+            # A real file only (no link that points out of the session folder)
+            entry_path = os.path.join(temp_dir, entry)
+            if os.path.islink(entry_path) or not os.path.isfile(entry_path):
                 return "File not found", 404
-            if hls_file.endswith('.m3u8'):
-                return send_from_directory(real_dir, hls_file, mimetype='application/vnd.apple.mpegurl')
+            if entry.endswith('.m3u8'):
+                return send_from_directory(temp_dir, entry, mimetype='application/vnd.apple.mpegurl')
             else:
-                return send_from_directory(real_dir, hls_file, mimetype='video/mp2t')
+                return send_from_directory(temp_dir, entry, mimetype='video/mp2t')
         
         return "File not ready", 404
     except Exception as e:

@@ -67,6 +67,21 @@ RECORDINGS = {
 VIDEO_SRC = re.compile(r'var videoSrc = (.+);')
 
 
+class InlineThread:
+    """threading.Thread stand-in: start() runs the target at once, so the playlist is there when the
+    route looks for it. (Other test files turn time.sleep into a no-op for the whole run, so a test
+    here must not need the route's wait loop.)"""
+
+    def __init__(self, target=None, args=(), kwargs=None, daemon=None, **_):
+        self._target, self._args, self._kwargs = target, args, kwargs or {}
+
+    def start(self):
+        self._target(*self._args, **self._kwargs)
+
+    def join(self, timeout=None):
+        pass
+
+
 def video_src(page_text):
     """The playlist URL the player page loads (a JS string in the page)."""
     literal = VIDEO_SRC.search(page_text).group(1)
@@ -105,6 +120,7 @@ class PlaybackCase(unittest.TestCase):
                     f.write(PLAYLIST)
             return subprocess.CompletedProcess(cmd, 0, stdout=b'', stderr=b'')
         self.patch('subprocess.run', side_effect=fake_run)
+        self.patch('threading.Thread', new=InlineThread)
 
     def patch(self, target, **kw):
         p = mock.patch(target, **kw)
