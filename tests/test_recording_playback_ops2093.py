@@ -392,5 +392,51 @@ class NoPassphraseInTheLog(PlaybackCase):
         self.assertEqual(bad, [])
 
 
+class PathRoutesSendNoFreePath(unittest.TestCase):
+    """A route whose URL rule has a <path:...> part takes slashes and dots from the caller.
+    Such a route must never give that text to send_file; send_from_directory with a checked
+    name is the way. This reads the editor's source, so it also holds for a route added later."""
+
+    def routes_with_a_path_part(self):
+        import ast
+        with open(test_download_pins.EDITOR, encoding='utf-8') as f:
+            tree = ast.parse(f.read())
+        funcs = {n.name: n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
+
+        def rule_of(call):
+            # app.route('<rule>', ...) -> '<rule>'
+            if (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute) and call.func.attr == 'route'
+                    and call.args and isinstance(call.args[0], ast.Constant) and isinstance(call.args[0].value, str)):
+                return call.args[0].value
+            return None
+        found = {}
+        for fn in funcs.values():
+            for dec in fn.decorator_list:
+                rule = rule_of(dec)
+                if rule and '<path:' in rule:
+                    found[rule] = fn
+        # the other form: app.route('<rule>', ...)(function)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and node.args and isinstance(node.args[0], ast.Name):
+                rule = rule_of(node.func)
+                if rule and '<path:' in rule and node.args[0].id in funcs:
+                    found[rule] = funcs[node.args[0].id]
+        return found, ast
+
+    def test_no_path_route_calls_send_file(self):
+        found, ast = self.routes_with_a_path_part()
+        self.assertIn('/api/recordings/hls/<session_id>/<filename>/<path:hls_file>', found,
+                      'the playback route was not found: this check reads nothing')
+        self.assertGreaterEqual(len(found), 4, sorted(found))
+        bad = []
+        for rule, fn in sorted(found.items()):
+            for node in ast.walk(fn):
+                if isinstance(node, ast.Call):
+                    name = getattr(node.func, 'id', None) or getattr(node.func, 'attr', None)
+                    if name == 'send_file':
+                        bad.append(f'{rule} ({fn.name}, line {node.lineno})')
+        self.assertEqual(bad, [], 'a <path:> route sends a file with send_file')
+
+
 if __name__ == '__main__':
     unittest.main()
