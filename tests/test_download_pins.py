@@ -359,18 +359,19 @@ class PythonPackagePinTest(unittest.TestCase):
                     bad.append('%s==%s needs Python %s, not %s' % (name, ver, spec, py))
         self.assertEqual(bad, [], 'pinned releases that do not install on a supported Python')
 
-    def test_dependabot_pip_updates_go_to_dev_and_may_move_urllib3_and_requests(self):
+    def test_dependabot_pip_updates_go_to_dev_and_urllib3_and_requests_have_no_version_hold(self):
         # urllib3 and requests used to be held back for Python 3.9 (ops #683); that hold is gone (ops #1030),
-        # so Dependabot may bump them again. Only major versions stay out of the automatic PRs.
+        # so no version range is held back. They are still left to a hand bump, like every package in VENV_PINS,
+        # because Dependabot edits requirements.txt and not VENV_PINS (ops #2213, tests/test_dependabot_venv_pins_ops2213.py).
         from ruamel.yaml import YAML
         cfg = YAML(typ='safe').load(self._text('.github/dependabot.yml'))
         pip = [u for u in cfg['updates'] if u['package-ecosystem'] == 'pip']
         self.assertEqual(len(pip), 1)
         self.assertEqual(pip[0]['target-branch'], 'dev')
         self.assertEqual(pip[0]['directory'], '/config-editor')
-        ignored = {i['dependency-name']: i.get('versions') for i in pip[0]['ignore']}
-        self.assertNotIn('urllib3', ignored)
-        self.assertNotIn('requests', ignored)
+        held = {i['dependency-name'] for i in pip[0]['ignore'] if i.get('versions')}
+        self.assertNotIn('urllib3', held)
+        self.assertNotIn('requests', held)
 
     def test_installer_installs_only_with_require_hashes(self):
         src = self._text('config-editor/Install_MediaMTX_Config_Editor.sh')
