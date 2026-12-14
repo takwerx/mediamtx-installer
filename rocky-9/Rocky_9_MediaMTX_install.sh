@@ -427,6 +427,19 @@ else
     fi
     mv "$CFG.tmp" "$CFG"
 
+    # The test stream is never recorded: the Ubuntu install says so and the web editor's Recording
+    # page says "teststream excluded". Upstream's file has no entry for it, so a Rocky box recorded
+    # the test stream once recording was turned on (ops #2098). This block runs on new installs
+    # only; an existing configuration that is kept never gets here.
+    if ! grep -qE '^  teststream:' "$CFG"; then
+        sed -i -E '/^paths:[[:space:]]*$/a\
+  teststream:\
+    record: no' "$CFG"
+    fi
+    if ! grep -qE '^  teststream:' "$CFG"; then
+        echo "WARNING: could not add 'teststream: record: no' under paths:; the test stream may be recorded when recording is on"
+    fi
+
     # Requests through the Caddy reverse proxy (HLS, WebRTC, API, metrics) arrive from
     # localhost. Trust Caddy's X-Forwarded-For so they are checked as the real client,
     # not as the localhost user above.
