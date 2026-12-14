@@ -366,7 +366,7 @@ there, MediaMTX must be healthy (`systemctl is-active mediamtx`, API answers) an
 | Tab | Fields to change | Where to read it back |
 |---|---|---|
 | Basic Settings | Log Level, Read Timeout, Write Timeout | `logLevel`, `readTimeout`, `writeTimeout` |
-| Protocols | RTSP port, RTSP Transport (all three menu values), RTSP Encryption, RTSPS port, RTMP port, RTMP Encryption, RTMPS port, HLS port, SRT port, **SRT Publish Passphrase, SRT Read Passphrase**, WebRTC port, WebRTC Encryption, WebRTC Additional Hosts | the matching keys, `pathDefaults` for the passphrases |
+| Protocols | RTSP port, RTSP Transport (all three menu values), RTSP Encryption, RTSPS port, RTMP port, RTMP Encryption, RTMPS port, HLS port, SRT port, **SRT Publish Passphrase, SRT Read Passphrase**, WebRTC port, WebRTC Encryption, WebRTC Additional Hosts, **Also allow WebRTC over TCP** (on and off) | the matching keys, `pathDefaults` for the passphrases, `webrtcLocalTCPAddress` (`:8189` on, `''` off; with WebRTC on, 8189/tcp open in the firewall only while it is on) |
 | Protocols | the on/off switches for RTSP, RTMP, HLS, WebRTC, SRT | `rtsp:`, `rtmp:`, `hls:`, `webrtc:`, `srt:` |
 | HLS Tuning | Variant, Segment Count, Segment Duration, Part Duration, Segment Max Size, Always Remux, Muxer Close After, Write Queue Size, MPEG-TS demux | the `hls*` keys, `writeQueueSize`, `pathDefaults.rtspDemuxMpegts` |
 | Recordings | Auto-Record, Auto-Delete | `pathDefaults.record`, `recordDeleteAfter` |
