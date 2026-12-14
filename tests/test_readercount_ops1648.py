@@ -260,7 +260,8 @@ class SaveYamlWarningTest(Base):
 
     def test_clean_save_is_a_plain_success(self):
         message, kind, written = self.save('logLevel: debug\n')
-        self.assertEqual((message, kind), ('YAML saved successfully', 'success'))
+        self.assertEqual(kind, 'success')
+        self.assertTrue(message.startswith('YAML saved to mediamtx.yml.'), message)  # wording: ops #1823
         self.assertEqual(written, 'logLevel: debug\n')
 
     def test_broken_yaml_is_still_refused(self):
