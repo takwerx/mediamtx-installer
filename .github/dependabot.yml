@@ -36,3 +36,24 @@ updates:
     ignore:
       - dependency-name: "*"
         update-types: ["version-update:semver-major"]
+      # Every package in requirements.txt is also listed in VENV_PINS in mediamtx_config_editor.py,
+      # because a console Update brings only that file. Dependabot edits requirements.txt and not
+      # VENV_PINS, so each of its PRs went red on test_the_pins_in_the_editor_match_requirements_txt
+      # (PR 131, idna). Move these by hand: change the version in requirements.txt (with its hashes)
+      # and in VENV_PINS in the same PR. A security update is not limited by this file; when one goes
+      # red the same way, change VENV_PINS on its branch. psutil is not in VENV_PINS, so it stays
+      # open to Dependabot. tests/test_dependabot_venv_pins_ops2213.py keeps this list in step
+      # with VENV_PINS (ops #2213).
+      - dependency-name: "flask"
+      - dependency-name: "jinja2"
+      - dependency-name: "markupsafe"
+      - dependency-name: "werkzeug"
+      - dependency-name: "blinker"
+      - dependency-name: "certifi"
+      - dependency-name: "charset-normalizer"
+      - dependency-name: "click"
+      - dependency-name: "idna"
+      - dependency-name: "itsdangerous"
+      - dependency-name: "requests"
+      - dependency-name: "ruamel.yaml"
+      - dependency-name: "urllib3"
