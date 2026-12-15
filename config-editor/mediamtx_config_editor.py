@@ -13710,6 +13710,18 @@ def toggle_protocol():
         if not isinstance(enabled, bool):
             return jsonify({'success': False, 'error': 'enabled must be true or false'}), 400
 
+        # A port another program holds would stop MediaMTX at start, and every protocol with it.
+        # Only checked when the protocol is off now: when it is on, MediaMTX itself holds the port.
+        if enabled and not read_yaml_flag(protocol):
+            conflict = protocol_port_conflict(protocol)
+            if conflict:
+                return jsonify({'success': False, 'error': conflict}), 409
+
+        # Kept to put the file back if MediaMTX does not stay up with the change.
+        with open(CONFIG_FILE, 'r') as f:
+            config_before = f.read()
+        was_running = mtx_unit_state() == 'active'
+
         value = 'yes' if enabled else 'no'
         set_config_line(f'{protocol}:', f'{protocol}: {value}', required=True)
 
@@ -13742,9 +13754,33 @@ def toggle_protocol():
             # session directly and read it, making the token check decorative.
             # 8189 carries media only and is safe - no media flows without a
             # negotiated session, and negotiating requires passing the proxy.
-            'webrtc': [('8189', 'udp')],
+            'webrtc': [(_listen_port('webrtcLocalUDPAddress', '8189'), 'udp')],
         }
-        
+
+        restart_warning = mtx_restart_warning()
+        # `systemctl restart` succeeds even when MediaMTX exits a second later (a port it cannot
+        # bind, a key this version refuses), and systemd then restarts it in a loop. Wait for it to
+        # stay up; if it does not, put the file back so the streams come back, and say why.
+        if not restart_warning and was_running and not mtx_wait_active(timeout=15, settle=4)[0]:
+            print(f'{protocol} toggle: MediaMTX did not stay running, restoring the previous mediamtx.yml', flush=True)
+            backup_config_file(f'{protocol} toggle rollback')
+            with open(CONFIG_FILE, 'w') as f:
+                f.write(config_before)
+            back_up = False
+            try:
+                mtx_restart_checked()
+                back_up = mtx_wait_active(timeout=15, settle=3)[0]
+            except Exception as e:
+                print(f'{protocol} toggle rollback restart failed: {e}', flush=True)
+            text = (f'MediaMTX did not stay running with {protocol.upper()} '
+                    f'{"on" if enabled else "off"}, so the change was undone. ')
+            text += ('MediaMTX is running again with the previous settings. ' if back_up else
+                     'MediaMTX did not come back up either. Open Service Control and press Restart. ')
+            text += 'Live Logs shows the reason (look for ERR).'
+            return jsonify({'success': False, 'rolled_back': True, 'error': text}), 500
+        if not restart_warning and not was_running:
+            time.sleep(3)
+
         if protocol == 'rtmp':
             # Configured ports, and RTMPS alongside RTMP when encryption is on.
             fw_changes = rtmp_firewall_changes(enabled, read_yaml_field('rtmpEncryption', 'no'))
@@ -13760,10 +13796,6 @@ def toggle_protocol():
                 fw_changes.append(('allow' if enabled else 'delete', webrtc_tcp_port(), 'tcp'))
         fw_warning = firewall_warning(fw_apply(fw_changes))
 
-        restart_warning = mtx_restart_warning()
-        if not restart_warning:
-            time.sleep(3)
-        
         message = f'{protocol.upper()} {"enabled" if enabled else "disabled"}'
         if fw_warning:
             message += '\n\n' + fw_warning
@@ -17431,27 +17463,113 @@ def webrtc_tcp_port():
     return port if port.isdigit() else ''
 
 
-def tcp_port_in_use(port):
-    """True when another program on this server already listens on TCP `port`.
+def listener_in_use(port, kind='tcp', host=''):
+    """True when another program on this server already holds `port` (kind 'tcp' or 'udp').
 
-    Turning WebRTC over TCP on while something else holds the port (on infra-TAK, CloudTAK's own
-    media server publishes 8189/tcp) would stop MediaMTX from starting, and every stream with it."""
+    `host` is the address MediaMTX would listen on ('' = every address). A test bind that fails
+    with EADDRINUSE is the same failure MediaMTX would hit; any other error (no permission for a
+    port below 1024, no IPv6) proves nothing and counts as free."""
     import errno
-    for family, host in ((socket.AF_INET, ''), (socket.AF_INET6, '::')):   # '' = every IPv4 address
+    sock_type = socket.SOCK_DGRAM if kind == 'udp' else socket.SOCK_STREAM
+    if host and host not in ('0.0.0.0', '::'):
+        family = socket.AF_INET6 if ':' in host else socket.AF_INET
+        tries = ((family, host),)
+    else:
+        tries = ((socket.AF_INET, ''), (socket.AF_INET6, '::'))   # '' = every IPv4 address
+    for family, bind_host in tries:
         try:
-            s = socket.socket(family, socket.SOCK_STREAM)
+            s = socket.socket(family, sock_type)
         except OSError:
             continue
         try:
             if family == socket.AF_INET6:
                 s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
-            s.bind((host, int(port)))
+            s.bind((bind_host, int(port)))
         except OSError as e:
             if e.errno == errno.EADDRINUSE:
                 return True
         finally:
             s.close()
     return False
+
+
+def tcp_port_in_use(port):
+    """True when another program on this server already listens on TCP `port`.
+
+    Turning WebRTC over TCP on while something else holds the port (on infra-TAK, CloudTAK's own
+    media server publishes 8189/tcp) would stop MediaMTX from starting, and every stream with it."""
+    return listener_in_use(port, 'tcp')
+
+
+def _listen_addr(field, default):
+    """(host, port) of a listener field such as `webrtcAddress: 127.0.0.1:8889`, or None when the
+    field is set to '' (listener off). host '' means every address."""
+    value = read_yaml_field(field, None)
+    value = default if value is None else str(value).split(' #', 1)[0].strip().strip('\'"')
+    if not value:
+        return None
+    host, _, port = value.rpartition(':')
+    host = host.strip('[]')
+    return (host, port) if port.isdigit() else None
+
+
+def protocol_listeners(protocol):
+    """The listeners MediaMTX opens when `protocol` is on, as (host, port, 'tcp'|'udp', yaml key).
+    Defaults are MediaMTX's own, for keys the file does not have."""
+    def enc(field):
+        return str(read_yaml_field(field, 'no') or 'no').split(' #', 1)[0].strip().strip('\'"').lower()
+    wanted = []
+    if protocol == 'rtsp':
+        if enc('rtspEncryption') != 'strict':
+            wanted.append(('rtspAddress', ':8554', 'tcp'))
+            transports = read_yaml_field('rtspTransports', None)
+            if transports is None:
+                transports = read_yaml_field('protocols', ['udp', 'multicast', 'tcp'])
+            if isinstance(transports, str):
+                transports = [transports]
+            if 'udp' in [str(t).strip().lower() for t in (transports or [])]:
+                wanted += [('rtpAddress', ':8000', 'udp'), ('rtcpAddress', ':8001', 'udp')]
+        if enc('rtspEncryption') in ('optional', 'strict', 'yes', 'true'):
+            wanted.append(('rtspsAddress', ':8322', 'tcp'))
+    elif protocol == 'rtmp':
+        if enc('rtmpEncryption') != 'strict':
+            wanted.append(('rtmpAddress', ':1935', 'tcp'))
+        if enc('rtmpEncryption') in ('optional', 'strict', 'yes', 'true'):
+            wanted.append(('rtmpsAddress', ':1936', 'tcp'))
+    elif protocol == 'hls':
+        wanted.append(('hlsAddress', ':8888', 'tcp'))
+    elif protocol == 'srt':
+        wanted.append(('srtAddress', ':8890', 'udp'))
+    elif protocol == 'webrtc':
+        wanted += [('webrtcAddress', ':8889', 'tcp'), ('webrtcLocalUDPAddress', ':8189', 'udp'),
+                   ('webrtcLocalTCPAddress', '', 'tcp')]
+    out = []
+    for field, default, kind in wanted:
+        addr = _listen_addr(field, default)
+        if addr:
+            out.append((addr[0], addr[1], kind, field))
+    return out
+
+
+def protocol_port_conflict(protocol):
+    """One plain sentence when turning `protocol` on would stop MediaMTX from starting because
+    another program already holds one of its ports, else ''.
+
+    MediaMTX exits at start when any listener cannot bind, so a switch that ignored this took every
+    protocol down, not just the one turned on. On infra-TAK, CloudTAK's media container publishes
+    8189/udp and 8189/tcp, the same ports as MediaMTX's WebRTC default."""
+    for host, port, kind, field in protocol_listeners(protocol):
+        if listener_in_use(port, kind, host):
+            text = (f'Port {port}/{kind} ({field}) is already used by another program on this server. '
+                    f'MediaMTX could not start with {protocol.upper()} on, and every stream would stop, '
+                    f'so nothing was changed.')
+            if protocol == 'webrtc' and port == '8189':
+                text += (' On infra-TAK, CloudTAK\'s media server uses 8189. To use WebRTC here, set '
+                         f'{field} to a free port (for example :8190) in Advanced YAML, then turn WebRTC on again.')
+            else:
+                text += f' Set {field} to a free port in Advanced YAML, or stop the other program.'
+            return text
+    return ''
 
 
 def rtmp_firewall_changes(enabled, encryption, rtmp_port=None, rtmps_port=None):
