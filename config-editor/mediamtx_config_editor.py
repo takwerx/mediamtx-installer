@@ -30,6 +30,8 @@ import psutil  # For system metrics
 
 app = Flask(__name__)
 app.secret_key = secrets.token_hex(32)  # Generate secure secret key
+# Show the box hostname in the console header (suggested by Mark) so multi-box users can tell instances apart
+app.jinja_env.globals['displayhostname'] = socket.gethostname()
 
 @app.after_request
 def add_no_cache_headers(response):
@@ -2049,6 +2051,12 @@ HTML_TEMPLATE = '''
             opacity: 0.9;
         }
         
+        .header .header-hostname {
+            font-size: 0.85rem;
+            opacity: 0.75;
+            margin-top: 4px;
+        }
+        
         .tabs {
             display: none;
         }
@@ -2570,6 +2578,7 @@ HTML_TEMPLATE = '''
             </div>
             <h1>{{ theme.headerTitle }}</h1>
             <p>{{ theme.subtitle }}</p>
+            <div class="header-hostname">Hostname: {{ displayhostname }}</div>
             <div class="header-badges" style="position: absolute; top: 15px; right: 30px; color: white; display: flex; align-items: center; gap: 10px;">
                 <span id="status-badge" style="padding: 6px 12px; border-radius: 5px; font-size: 14px; background: rgba(255,255,255,0.2);">
                     <span id="status-text">Loading...</span>
