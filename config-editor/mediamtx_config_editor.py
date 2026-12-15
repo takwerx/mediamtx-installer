@@ -30,8 +30,30 @@ import psutil  # For system metrics
 
 app = Flask(__name__)
 app.secret_key = secrets.token_hex(32)  # Generate secure secret key
-# Show the box hostname in the console header (suggested by Mark) so multi-box users can tell instances apart
-app.jinja_env.globals['displayhostname'] = socket.gethostname()
+# Show which box this is in the console header (suggested by Mark) so multi-box users can tell instances apart.
+# Standalone: the OS hostname (the admin sets it). infra-TAK: the OS hostname is just the VM name, so use the
+# name the browser asked for -- Caddy passes Host through, so that is stream.<fqdn>.
+_OS_HOSTNAME = socket.gethostname()
+
+
+@app.context_processor
+def _inject_displayhostname():
+    name = _OS_HOSTNAME
+    if infra_tak_unit():
+        try:
+            host = (request.host or '').strip()
+            if host.startswith('['):          # [IPv6]:port -> an address, not a name
+                host = ''
+            else:
+                host = host.rsplit(':', 1)[0]
+            if host and host.lower() != 'localhost':
+                try:
+                    ipaddress.ip_address(host)  # an IP says nothing more than the hostname
+                except ValueError:
+                    name = host
+        except Exception:
+            pass
+    return {'displayhostname': name}
 
 @app.after_request
 def add_no_cache_headers(response):
