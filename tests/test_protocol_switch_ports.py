@@ -16,6 +16,10 @@ What is checked:
   - When MediaMTX was running and does not stay up after the restart, the previous mediamtx.yml is
     put back, MediaMTX restarted, and the switch reports the failure instead of success. The firewall
     is not changed.
+  - On infra-TAK (ops #2123, #2266) CloudTAK Go Live holds 8189 until infra-TAK sees `webrtc: yes` in
+    mediamtx.yml and moves Go Live to 8190. There the switch writes `webrtc: yes`, waits for 8189 to be
+    free, and only then restarts MediaMTX. If 8189 stays held, the file goes back and MediaMTX is never
+    restarted. Any other port in the way is refused at once, as on any box.
   - The WebRTC firewall rule follows webrtcLocalUDPAddress, so a box that moved WebRTC off 8189
     opens the port MediaMTX really uses.
 
@@ -56,7 +60,9 @@ def set_line(text, key, value):
     return re.sub(rf'^{key}:.*$', f'{key}: {value}', text, count=1, flags=re.M)
 
 
-class ProtocolSwitch(EditorTestCase):
+class SwitchBase(EditorTestCase):
+    """Shared setup: no tests here."""
+
     def setUp(self):
         super().setUp()
         self.mod.CONFIG_FILE = os.path.join(self._tmp.name, 'mediamtx.yml')
@@ -86,6 +92,9 @@ class ProtocolSwitch(EditorTestCase):
         resp = self.client.post('/api/protocols/toggle', json={'protocol': protocol, 'enabled': enabled})
         return resp.status_code, resp.get_json()
 
+
+
+class ProtocolSwitch(SwitchBase):
     # --- every protocol on and off ---------------------------------------------------------------
 
     def test_every_protocol_goes_on_and_off(self):
@@ -108,7 +117,6 @@ class ProtocolSwitch(EditorTestCase):
         self.assertFalse(body['success'])
         self.assertIn('8189/udp', body['error'])
         self.assertIn('webrtcLocalUDPAddress', body['error'])
-        self.assertIn('CloudTAK', body['error'])
         self.assertIn('nothing was changed', body['error'])
         self.assertEqual(self.cfg(), before)
         self.assertEqual(self.fw, [])
@@ -208,3 +216,67 @@ class ProtocolSwitch(EditorTestCase):
         status, body = self.toggle('webrtc', True)
         self.assertEqual(status, 200, body)
         self.assertEqual(line_of(self.cfg(), 'webrtc'), 'yes')
+
+
+class InfraTakGoLiveHandoff(SwitchBase):
+    """infra-TAK box: WebRTC on while CloudTAK Go Live holds 8189."""
+
+    def setUp(self):
+        super().setUp()
+        self.mod.infra_tak_unit = lambda: True
+        self.polls = []
+
+        def held_until(polls_left):
+            def in_use(port, kind='tcp', host=''):
+                if (str(port), kind) != ('8189', 'udp'):
+                    return (str(port), kind) in self.held
+                # What infra-TAK sees while we wait: the file must already say webrtc: yes.
+                self.polls.append(line_of(self.cfg(), 'webrtc'))
+                return len(self.polls) <= polls_left
+            return in_use
+        self.held_until = held_until
+
+    def test_waits_for_go_live_to_move_then_turns_webrtc_on(self):
+        self.mod.listener_in_use = self.held_until(4)       # free after infra-TAK moves Go Live
+        status, body = self.toggle('webrtc', True)
+        self.assertEqual(status, 200, body)
+        self.assertTrue(body['success'])
+        self.assertEqual(line_of(self.cfg(), 'webrtc'), 'yes')
+        self.assertIn('yes', self.polls[1:])                # infra-TAK could see the change while we waited
+        self.assertEqual(self.restarts, ['restart'])       # one restart, after the port was free
+        self.assertIn(('allow', '8189', 'udp'), self.fw)
+
+    def test_go_live_never_moves_file_goes_back_and_mediamtx_is_not_restarted(self):
+        self.mod.listener_in_use = self.held_until(10 ** 6)
+        before = self.cfg()
+        status, body = self.toggle('webrtc', True)
+        self.assertEqual(status, 409)
+        self.assertIn('CloudTAK Go Live still holds port 8189', body['error'])
+        self.assertIn('Update infra-TAK', body['error'])
+        self.assertIn('MediaMTX kept running', body['error'])
+        self.assertEqual(self.cfg(), before)
+        self.assertEqual(self.restarts, [])
+        self.assertEqual(self.fw, [])
+
+    def test_another_port_in_the_way_is_refused_at_once(self):
+        self.held.add(('8889', 'tcp'))
+        self.mod.listener_in_use = self.held_until(10 ** 6)
+        status, body = self.toggle('webrtc', True)
+        self.assertEqual(status, 409)
+        self.assertIn('8889/tcp', body['error'])
+        self.assertEqual(self.restarts, [])
+
+    def test_not_infra_tak_is_refused_at_once(self):
+        self.mod.infra_tak_unit = lambda: False
+        self.mod.listener_in_use = self.held_until(10 ** 6)
+        status, body = self.toggle('webrtc', True)
+        self.assertEqual(status, 409)
+        self.assertIn('8189/udp', body['error'])
+        self.assertLessEqual(len(self.polls), 1)
+
+    def test_turning_webrtc_off_needs_no_wait(self):
+        self.put(set_line(ubuntu_template(), 'webrtc', 'yes'))
+        self.mod.listener_in_use = self.held_until(10 ** 6)
+        status, body = self.toggle('webrtc', False)
+        self.assertEqual(status, 200, body)
+        self.assertEqual(self.polls, [])

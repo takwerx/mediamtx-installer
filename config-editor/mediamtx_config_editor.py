@@ -9165,7 +9165,7 @@ HTML_TEMPLATE = '''
                 return;
             }
             
-            const busy = mtxToast('info', `${isEnabled ? 'Enabling' : 'Disabling'} ${protocol.toUpperCase()}... Restarting MediaMTX...`, 90000);
+            const busy = mtxToast('info', `${isEnabled ? 'Enabling' : 'Disabling'} ${protocol.toUpperCase()}... Restarting MediaMTX...`, 150000);
             
             mtxSend('/api/protocols/toggle', {protocol: protocol, enabled: isEnabled}).then(res => {
                 mtxToastRemove(busy);
@@ -13712,10 +13712,14 @@ def toggle_protocol():
 
         # A port another program holds would stop MediaMTX at start, and every protocol with it.
         # Only checked when the protocol is off now: when it is on, MediaMTX itself holds the port.
+        # On infra-TAK, WebRTC's 8189 held by CloudTAK Go Live is the one exception: see webrtc_handoff_wanted.
+        handoff = []
         if enabled and not read_yaml_flag(protocol):
-            conflict = protocol_port_conflict(protocol)
-            if conflict:
-                return jsonify({'success': False, 'error': conflict}), 409
+            held = protocol_port_conflicts(protocol)
+            if protocol == 'webrtc' and webrtc_handoff_wanted(held):
+                handoff = held
+            elif held:
+                return jsonify({'success': False, 'error': protocol_port_conflict(protocol, held)}), 409
 
         # Kept to put the file back if MediaMTX does not stay up with the change.
         with open(CONFIG_FILE, 'r') as f:
@@ -13741,6 +13745,19 @@ def toggle_protocol():
                     print(f"✓ WebRTC signalling bound to 127.0.0.1:{port} (was {current})", flush=True)
             except Exception as e:
                 print(f"Warning: could not pin webrtcAddress to loopback: {e}", flush=True)
+
+        # infra-TAK hand-off: `webrtc: yes` is in the file now, which is what tells infra-TAK to move
+        # CloudTAK Go Live to 8190. MediaMTX keeps running on the old settings until 8189 is free.
+        if handoff:
+            print(f'webrtc toggle: 8189 held (CloudTAK Go Live), waiting up to {WEBRTC_HANDOFF_WAIT}s for infra-TAK to move it', flush=True)
+            if not wait_for_ports_free(handoff):
+                with open(CONFIG_FILE, 'w') as f:
+                    f.write(config_before)
+                return jsonify({'success': False, 'error': (
+                    f'CloudTAK Go Live still holds port {WEBRTC_ICE_PORT} after {WEBRTC_HANDOFF_WAIT} seconds. '
+                    'infra-TAK moves Go Live to port 8190 when WebRTC is on here, but it did not. '
+                    'Nothing was changed, and MediaMTX kept running. Update infra-TAK, then turn WebRTC on again.')}), 409
+            print('webrtc toggle: 8189 is free, restarting MediaMTX', flush=True)
 
         # Auto-manage the firewall for protocol ports
         protocol_ports = {
@@ -17551,25 +17568,51 @@ def protocol_listeners(protocol):
     return out
 
 
-def protocol_port_conflict(protocol):
+def protocol_port_conflicts(protocol):
+    """The listeners of `protocol` that another program holds now: [(host, port, kind, yaml key)]."""
+    return [l for l in protocol_listeners(protocol) if listener_in_use(l[1], l[2], l[0])]
+
+
+def protocol_port_conflict(protocol, held=None):
     """One plain sentence when turning `protocol` on would stop MediaMTX from starting because
     another program already holds one of its ports, else ''.
 
     MediaMTX exits at start when any listener cannot bind, so a switch that ignored this took every
-    protocol down, not just the one turned on. On infra-TAK, CloudTAK's media container publishes
-    8189/udp and 8189/tcp, the same ports as MediaMTX's WebRTC default."""
-    for host, port, kind, field in protocol_listeners(protocol):
-        if listener_in_use(port, kind, host):
-            text = (f'Port {port}/{kind} ({field}) is already used by another program on this server. '
-                    f'MediaMTX could not start with {protocol.upper()} on, and every stream would stop, '
-                    f'so nothing was changed.')
-            if protocol == 'webrtc' and port == '8189':
-                text += (' On infra-TAK, CloudTAK\'s media server uses 8189. To use WebRTC here, set '
-                         f'{field} to a free port (for example :8190) in Advanced YAML, then turn WebRTC on again.')
-            else:
-                text += f' Set {field} to a free port in Advanced YAML, or stop the other program.'
-            return text
-    return ''
+    protocol down, not just the one turned on."""
+    if held is None:
+        held = protocol_port_conflicts(protocol)
+    if not held:
+        return ''
+    _host, port, kind, field = held[0]
+    return (f'Port {port}/{kind} ({field}) is already used by another program on this server. '
+            f'MediaMTX could not start with {protocol.upper()} on, and every stream would stop, '
+            f'so nothing was changed. Set {field} to a free port in Advanced YAML, or stop the other program.')
+
+
+# infra-TAK (ops #2123, #2266): CloudTAK's media container (Go Live) publishes 8189 tcp+udp, the same
+# ports as MediaMTX's WebRTC media. The agreed split: this MediaMTX keeps 8189, and infra-TAK moves
+# Go Live to 8190 when it sees `webrtc: yes` in mediamtx.yml. So on infra-TAK the switch writes
+# `webrtc: yes`, waits for 8189 to be free, and only then restarts MediaMTX.
+WEBRTC_ICE_PORT = '8189'
+WEBRTC_HANDOFF_WAIT = 90        # seconds; infra-TAK looks every 10 s, then recreates one container
+WEBRTC_HANDOFF_STEP = 3
+
+
+def webrtc_handoff_wanted(held):
+    """True when the only ports in the way of WebRTC are its media ports on 8189 on an infra-TAK box:
+    CloudTAK's Go Live, which infra-TAK moves to 8190 once mediamtx.yml says `webrtc: yes`."""
+    return (bool(held) and infra_tak_unit() and
+            all(port == WEBRTC_ICE_PORT and field in ('webrtcLocalUDPAddress', 'webrtcLocalTCPAddress')
+                for _h, port, _k, field in held))
+
+
+def wait_for_ports_free(held, wait=WEBRTC_HANDOFF_WAIT, step=WEBRTC_HANDOFF_STEP):
+    """Poll until no listener in `held` is in use, at most `wait` seconds. True when all are free."""
+    for _ in range(max(1, int(wait // step)) + 1):
+        if not any(listener_in_use(port, kind, host) for host, port, kind, _f in held):
+            return True
+        time.sleep(step)
+    return False
 
 
 def rtmp_firewall_changes(enabled, encryption, rtmp_port=None, rtmps_port=None):
