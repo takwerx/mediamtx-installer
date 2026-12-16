@@ -224,27 +224,49 @@ class InfraTakGoLiveHandoff(SwitchBase):
     def setUp(self):
         super().setUp()
         self.mod.infra_tak_unit = lambda: True
-        self.polls = []
+        self.polls = []      # what infra-TAK could see at each look: (webrtc in mediamtx.yml, signal file there)
 
         def held_until(polls_left):
             def in_use(port, kind='tcp', host=''):
                 if (str(port), kind) != ('8189', 'udp'):
                     return (str(port), kind) in self.held
-                # What infra-TAK sees while we wait: the file must already say webrtc: yes.
-                self.polls.append(line_of(self.cfg(), 'webrtc'))
+                self.polls.append((line_of(self.cfg(), 'webrtc'), self.wanted()))
                 return len(self.polls) <= polls_left
             return in_use
         self.held_until = held_until
 
-    def test_waits_for_go_live_to_move_then_turns_webrtc_on(self):
+    def wanted(self):
+        return os.path.exists(self.mod.webrtc_wanted_path())
+
+    def test_signal_file_first_then_webrtc_on_without_a_crash(self):
         self.mod.listener_in_use = self.held_until(4)       # free after infra-TAK moves Go Live
         status, body = self.toggle('webrtc', True)
         self.assertEqual(status, 200, body)
         self.assertTrue(body['success'])
+        # While 8189 was taken, mediamtx.yml still said no (MediaMTX reloads it by itself), and the
+        # signal file asked infra-TAK to move Go Live.
+        self.assertEqual(set(self.polls[1:]), {('no', True)})
         self.assertEqual(line_of(self.cfg(), 'webrtc'), 'yes')
-        self.assertIn('yes', self.polls[1:])                # infra-TAK could see the change while we waited
+        self.assertFalse(self.wanted())                     # the flag in the file carries it from here
         self.assertEqual(self.restarts, ['restart'])       # one restart, after the port was free
         self.assertIn(('allow', '8189', 'udp'), self.fw)
+
+    def test_older_infra_tak_gets_the_flag_in_mediamtx_yml_after_30s(self):
+        signal_polls = int(self.mod.WEBRTC_HANDOFF_SIGNAL_WAIT // self.mod.WEBRTC_HANDOFF_STEP) + 1
+        self.mod.listener_in_use = self.held_until(signal_polls + 3)
+        status, body = self.toggle('webrtc', True)
+        self.assertEqual(status, 200, body)
+        self.assertEqual(set(self.polls[1:signal_polls + 1]), {('no', True)})
+        self.assertEqual(self.polls[signal_polls + 1][0], 'yes')
+        self.assertEqual(line_of(self.cfg(), 'webrtc'), 'yes')
+        self.assertFalse(self.wanted())
+
+    def test_signal_file_cannot_be_made_falls_back_to_mediamtx_yml(self):
+        self.mod.WEBRTC_WANTED_NAME = os.path.join('no-such-folder', 'mediamtx-webrtc-wanted')
+        self.mod.listener_in_use = self.held_until(4)
+        status, body = self.toggle('webrtc', True)
+        self.assertEqual(status, 200, body)
+        self.assertEqual(self.polls[1][0], 'yes')
 
     def test_go_live_never_moves_file_goes_back_and_mediamtx_is_not_restarted(self):
         self.mod.listener_in_use = self.held_until(10 ** 6)
@@ -255,8 +277,20 @@ class InfraTakGoLiveHandoff(SwitchBase):
         self.assertIn('Update infra-TAK', body['error'])
         self.assertIn('MediaMTX kept running', body['error'])
         self.assertEqual(self.cfg(), before)
+        self.assertFalse(self.wanted())                     # Go Live may go back to 8189
         self.assertEqual(self.restarts, [])
         self.assertEqual(self.fw, [])
+        self.assertLessEqual(len(self.polls), int(self.mod.WEBRTC_HANDOFF_WAIT // self.mod.WEBRTC_HANDOFF_STEP) + 3)
+
+    def test_mediamtx_does_not_stay_up_removes_the_signal_file_too(self):
+        self.mod.listener_in_use = self.held_until(2)
+        self.stays_up = [False, True]
+        before = self.cfg()
+        status, body = self.toggle('webrtc', True)
+        self.assertEqual(status, 500)
+        self.assertTrue(body['rolled_back'])
+        self.assertEqual(self.cfg(), before)
+        self.assertFalse(self.wanted())
 
     def test_another_port_in_the_way_is_refused_at_once(self):
         self.held.add(('8889', 'tcp'))
@@ -273,6 +307,7 @@ class InfraTakGoLiveHandoff(SwitchBase):
         self.assertEqual(status, 409)
         self.assertIn('8189/udp', body['error'])
         self.assertLessEqual(len(self.polls), 1)
+        self.assertFalse(self.wanted())
 
     def test_turning_webrtc_off_needs_no_wait(self):
         self.put(set_line(ubuntu_template(), 'webrtc', 'yes'))

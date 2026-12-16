@@ -4925,6 +4925,11 @@ HTML_TEMPLATE = '''
                 startLogStream();
             }
             
+            // Protocol switches: read them again, so a page left open does not show an old state
+            if (tabName === 'protocols' && typeof loadProtocolStatuses === 'function') {
+                loadProtocolStatuses();
+            }
+
             // Load users when Users & Auth tab is opened
             if (tabName === 'users' && typeof loadMediaMTXUsers === 'function') {
                 loadMediaMTXUsers();
@@ -9177,8 +9182,10 @@ HTML_TEMPLATE = '''
                     }
                 } else {
                     mtxToast('error', protocol.toUpperCase() + ' was not changed. ' + res.error);
-                    loadProtocolStatuses();
                 }
+                // Show what the file says now, after success or failure: a switch can take a minute
+                // on infra-TAK, and another console tab can change it in that time.
+                loadProtocolStatuses();
             });
         }
         
@@ -13696,6 +13703,7 @@ def get_protocols_status():
 @admin_api_required
 def toggle_protocol():
     """Toggle protocol on/off"""
+    wanted_file = False   # the WebRTC signal file for infra-TAK: always removed again on the way out
     try:
         data = request.get_json(silent=True)
         if not isinstance(data, dict):
@@ -13726,6 +13734,28 @@ def toggle_protocol():
             config_before = f.read()
         was_running = mtx_unit_state() == 'active'
 
+        # infra-TAK hand-off: ask infra-TAK to move CloudTAK Go Live off 8189 BEFORE `webrtc: yes` goes
+        # into mediamtx.yml. MediaMTX reloads its file by itself when it changes, so the flag in the file
+        # while Go Live still held 8189 made MediaMTX exit and every stream stopped for a few seconds.
+        if handoff:
+            wanted_file = set_webrtc_wanted(True)
+            print(f'webrtc toggle: 8189 held (CloudTAK Go Live), waiting up to {WEBRTC_HANDOFF_WAIT}s for infra-TAK to move it', flush=True)
+            free = wanted_file and wait_for_ports_free(handoff, wait=WEBRTC_HANDOFF_SIGNAL_WAIT)
+            if not free:
+                # An infra-TAK from before the signal file reads only mediamtx.yml. MediaMTX can restart
+                # once while Go Live moves, as it did before the signal file.
+                print('webrtc toggle: no move yet, writing webrtc: yes to mediamtx.yml for an older infra-TAK', flush=True)
+                set_config_line('webrtc:', 'webrtc: yes', required=True)
+                free = wait_for_ports_free(handoff, wait=WEBRTC_HANDOFF_WAIT - (WEBRTC_HANDOFF_SIGNAL_WAIT if wanted_file else 0))
+            if not free:
+                with open(CONFIG_FILE, 'w') as f:
+                    f.write(config_before)
+                return jsonify({'success': False, 'error': (
+                    f'CloudTAK Go Live still holds port {WEBRTC_ICE_PORT} after {WEBRTC_HANDOFF_WAIT} seconds. '
+                    'infra-TAK moves Go Live to port 8190 when WebRTC is on here, but it did not. '
+                    'Nothing was changed, and MediaMTX kept running. Update infra-TAK, then turn WebRTC on again.')}), 409
+            print('webrtc toggle: 8189 is free, restarting MediaMTX', flush=True)
+
         value = 'yes' if enabled else 'no'
         set_config_line(f'{protocol}:', f'{protocol}: {value}', required=True)
 
@@ -13745,19 +13775,6 @@ def toggle_protocol():
                     print(f"✓ WebRTC signalling bound to 127.0.0.1:{port} (was {current})", flush=True)
             except Exception as e:
                 print(f"Warning: could not pin webrtcAddress to loopback: {e}", flush=True)
-
-        # infra-TAK hand-off: `webrtc: yes` is in the file now, which is what tells infra-TAK to move
-        # CloudTAK Go Live to 8190. MediaMTX keeps running on the old settings until 8189 is free.
-        if handoff:
-            print(f'webrtc toggle: 8189 held (CloudTAK Go Live), waiting up to {WEBRTC_HANDOFF_WAIT}s for infra-TAK to move it', flush=True)
-            if not wait_for_ports_free(handoff):
-                with open(CONFIG_FILE, 'w') as f:
-                    f.write(config_before)
-                return jsonify({'success': False, 'error': (
-                    f'CloudTAK Go Live still holds port {WEBRTC_ICE_PORT} after {WEBRTC_HANDOFF_WAIT} seconds. '
-                    'infra-TAK moves Go Live to port 8190 when WebRTC is on here, but it did not. '
-                    'Nothing was changed, and MediaMTX kept running. Update infra-TAK, then turn WebRTC on again.')}), 409
-            print('webrtc toggle: 8189 is free, restarting MediaMTX', flush=True)
 
         # Auto-manage the firewall for protocol ports
         protocol_ports = {
@@ -13817,9 +13834,13 @@ def toggle_protocol():
         if fw_warning:
             message += '\n\n' + fw_warning
         return jsonify(with_warning({'success': True, 'enabled': enabled, 'message': message, 'firewall_warning': fw_warning}, restart_warning))
-            
+
     except Exception as e:
         return jsonify({'success': False, 'error': str(e)}), 500
+    finally:
+        # The flag is in mediamtx.yml now (infra-TAK reads it there), or the change was undone.
+        if wanted_file:
+            set_webrtc_wanted(False)
 
 
 # === RECORDING ENDPOINTS ===
@@ -17591,16 +17612,40 @@ def protocol_port_conflict(protocol, held=None):
 
 # infra-TAK (ops #2123, #2266): CloudTAK's media container (Go Live) publishes 8189 tcp+udp, the same
 # ports as MediaMTX's WebRTC media. The agreed split: this MediaMTX keeps 8189, and infra-TAK moves
-# Go Live to 8190 when it sees `webrtc: yes` in mediamtx.yml. So on infra-TAK the switch writes
-# `webrtc: yes`, waits for 8189 to be free, and only then restarts MediaMTX.
+# Go Live to 8190 when it sees `webrtc: yes` in mediamtx.yml, or the signal file below. So on infra-TAK
+# the switch makes the signal file, waits for 8189 to be free, and only then writes `webrtc: yes` and
+# restarts MediaMTX. Writing the flag first made MediaMTX reload the file while 8189 was still taken.
 WEBRTC_ICE_PORT = '8189'
 WEBRTC_HANDOFF_WAIT = 90        # seconds; infra-TAK looks every 10 s, then recreates one container
+WEBRTC_HANDOFF_SIGNAL_WAIT = 30 # seconds on the signal file alone, then mediamtx.yml for an older infra-TAK
 WEBRTC_HANDOFF_STEP = 3
+WEBRTC_WANTED_NAME = 'mediamtx-webrtc-wanted'   # next to mediamtx.yml; infra-TAK reads only its age
+
+
+def webrtc_wanted_path():
+    return os.path.join(os.path.dirname(CONFIG_FILE), WEBRTC_WANTED_NAME)
+
+
+def set_webrtc_wanted(on):
+    """Make (on) or remove the signal file that asks infra-TAK to free 8189 for WebRTC.
+    True when the file is in place (on) or gone (off). Never raises."""
+    path = webrtc_wanted_path()
+    try:
+        if on:
+            with open(path, 'w') as f:
+                f.write(f'{int(time.time())}\n')
+            os.chmod(path, 0o644)
+        elif os.path.exists(path):
+            os.remove(path)
+        return True
+    except OSError as e:
+        print(f'webrtc toggle: signal file {path} not {"made" if on else "removed"}: {e}', flush=True)
+        return False
 
 
 def webrtc_handoff_wanted(held):
     """True when the only ports in the way of WebRTC are its media ports on 8189 on an infra-TAK box:
-    CloudTAK's Go Live, which infra-TAK moves to 8190 once mediamtx.yml says `webrtc: yes`."""
+    CloudTAK's Go Live, which infra-TAK moves to 8190 when asked (see set_webrtc_wanted)."""
     return (bool(held) and infra_tak_unit() and
             all(port == WEBRTC_ICE_PORT and field in ('webrtcLocalUDPAddress', 'webrtcLocalTCPAddress')
                 for _h, port, _k, field in held))
