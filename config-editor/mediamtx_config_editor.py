@@ -13704,6 +13704,7 @@ def get_protocols_status():
 def toggle_protocol():
     """Toggle protocol on/off"""
     wanted_file = False   # the WebRTC signal file for infra-TAK: always removed again on the way out
+    paused = False        # MediaMTX stopped by this switch while Go Live holds 8189: always started again
     try:
         data = request.get_json(silent=True)
         if not isinstance(data, dict):
@@ -13742,18 +13743,51 @@ def toggle_protocol():
             print(f'webrtc toggle: 8189 held (CloudTAK Go Live), waiting up to {WEBRTC_HANDOFF_WAIT}s for infra-TAK to move it', flush=True)
             free = wanted_file and wait_for_ports_free(handoff, wait=WEBRTC_HANDOFF_SIGNAL_WAIT)
             if not free:
-                # An infra-TAK from before the signal file reads only mediamtx.yml. MediaMTX can restart
-                # once while Go Live moves, as it did before the signal file.
-                print('webrtc toggle: no move yet, writing webrtc: yes to mediamtx.yml for an older infra-TAK', flush=True)
+                # An infra-TAK from before the signal file reads only mediamtx.yml (and the watcher of a
+                # console that just restarted needs about 110 s for its first look). MediaMTX reloads that
+                # file by itself and cannot bind 8189 while Go Live holds it: it would exit and systemd would
+                # restart it in a loop. So MediaMTX is stopped first, for up to the rest of the wait, and
+                # started again once 8189 is free (or at once on the old file when it never is).
+                if was_running:
+                    print('webrtc toggle: no move yet, pausing MediaMTX while mediamtx.yml says webrtc: yes', flush=True)
+                    paused = True
+                    res = mtx_systemctl('stop')
+                    if res.returncode != 0:
+                        err = res.stderr.decode('utf-8', 'replace').strip() if isinstance(res.stderr, bytes) else str(res.stderr or '')
+                        paused = False
+                        return jsonify({'success': False, 'error': 'Could not pause MediaMTX while Go Live holds port ' +
+                                        f'{WEBRTC_ICE_PORT}: ' + (err[:200] or 'systemctl stop failed') +
+                                        '. Nothing was changed.'}), 500
+                else:
+                    print('webrtc toggle: no move yet, writing webrtc: yes to mediamtx.yml for an older infra-TAK', flush=True)
                 set_config_line('webrtc:', 'webrtc: yes', required=True)
-                free = wait_for_ports_free(handoff, wait=WEBRTC_HANDOFF_WAIT - (WEBRTC_HANDOFF_SIGNAL_WAIT if wanted_file else 0))
+                pause_wait = WEBRTC_HANDOFF_WAIT - (WEBRTC_HANDOFF_SIGNAL_WAIT if wanted_file else 0)
+                free = wait_for_ports_free(handoff, wait=pause_wait)
             if not free:
                 with open(CONFIG_FILE, 'w') as f:
                     f.write(config_before)
-                return jsonify({'success': False, 'error': (
-                    f'CloudTAK Go Live still holds port {WEBRTC_ICE_PORT} after {WEBRTC_HANDOFF_WAIT} seconds. '
-                    'infra-TAK moves Go Live to port 8190 when WebRTC is on here, but it did not. '
-                    'Nothing was changed, and MediaMTX kept running. Update infra-TAK, then turn WebRTC on again.')}), 409
+                back_up = True
+                if paused:
+                    # Start MediaMTX again on the old file, now.
+                    back_up = False
+                    try:
+                        mtx_restart_checked()
+                        back_up = mtx_wait_active(timeout=15, settle=3)[0]
+                    except Exception as e:
+                        print(f'webrtc toggle: MediaMTX did not start again after the wait: {e}', flush=True)
+                    paused = False
+                text = (f'CloudTAK Go Live still holds port {WEBRTC_ICE_PORT} after {WEBRTC_HANDOFF_WAIT} seconds. '
+                        'infra-TAK moves Go Live to port 8190 when WebRTC is on here, but it did not. '
+                        'Nothing was changed. ')
+                if not back_up:
+                    text += ('MediaMTX was paused during the wait and did not start again. '
+                             'Open Service Control and press Restart. ')
+                elif was_running:
+                    text += (f'MediaMTX was paused for up to {pause_wait} seconds '
+                             'during the wait and is running again with the old settings. ')
+                text += ('Update infra-TAK, then turn WebRTC on again. If infra-TAK was restarted a moment ago, '
+                         'wait two minutes and try again.')
+                return jsonify({'success': False, 'error': text}), 409
             print('webrtc toggle: 8189 is free, restarting MediaMTX', flush=True)
 
         value = 'yes' if enabled else 'no'
@@ -13792,6 +13826,7 @@ def toggle_protocol():
         }
 
         restart_warning = mtx_restart_warning()
+        paused = False   # the restart above started it again, or said why not
         # `systemctl restart` succeeds even when MediaMTX exits a second later (a port it cannot
         # bind, a key this version refuses), and systemd then restarts it in a loop. Wait for it to
         # stay up; if it does not, put the file back so the streams come back, and say why.
@@ -13841,6 +13876,12 @@ def toggle_protocol():
         # The flag is in mediamtx.yml now (infra-TAK reads it there), or the change was undone.
         if wanted_file:
             set_webrtc_wanted(False)
+        # An error while MediaMTX was paused must never leave it stopped.
+        if paused:
+            try:
+                mtx_systemctl('start')
+            except Exception as e:
+                print(f'webrtc toggle: could not start MediaMTX again: {e}', flush=True)
 
 
 # === RECORDING ENDPOINTS ===
