@@ -23,12 +23,17 @@ What is checked:
     first: MediaMTX reloads its file by itself and exits when 8189 is held (ops #2224). It starts again
     when 8189 is free, or at once on the old file when it never is. Any other port in the way is
     refused at once, as on any box.
+  - A port that only has TIME_WAIT sockets left (a viewer or publisher just closed a connection the
+    server side closed first) is free: MediaMTX (Go) sets SO_REUSEADDR and starts, so the check must
+    not refuse (ops #2224). Real sockets, every switch that listens on TCP, and a live listener of
+    every kind (plain, SO_REUSEADDR, dual-stack) is still found.
   - The WebRTC firewall rule follows webrtcLocalUDPAddress, so a box that moved WebRTC off 8189
     opens the port MediaMTX really uses.
 
 Run: python3 -I -m pytest tests/test_protocol_switch_ports.py -q   (needs flask, ruamel.yaml, psutil, pytest)
 Proof that it fails without the change: MTX_EDITOR_UNDER_TEST=/path/to/old/mediamtx_config_editor.py
 """
+import errno
 import os
 import re
 import socket
@@ -62,6 +67,41 @@ def line_of(text, key):
 
 def set_line(text, key, value):
     return re.sub(rf'^{key}:.*$', f'{key}: {value}', text, count=1, flags=re.M)
+
+
+def make_time_wait(port=0):
+    """Leave `port` (0 = pick one) on 127.0.0.1 with only a TIME_WAIT socket, as after a viewer
+    closed: a client connects, the SERVER side closes first (that side gets TIME_WAIT), nothing
+    listens afterwards. Returns the port. Proves the state first: a plain bind must still fail."""
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(('127.0.0.1', port))
+    srv.listen(1)
+    port = srv.getsockname()[1]
+    cli = socket.create_connection(('127.0.0.1', port))
+    conn, _ = srv.accept()
+    conn.close()                    # server closes first -> TIME_WAIT on the server's port
+    cli.recv(1)                     # sees the close
+    cli.close()
+    srv.close()
+    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)     # no SO_REUSEADDR: what the old check did
+    try:
+        probe.bind(('', port))
+    except OSError as e:
+        assert e.errno == errno.EADDRINUSE, e
+    else:
+        raise AssertionError('test setup: no TIME_WAIT left on port %d' % port)
+    finally:
+        probe.close()
+    return port
+
+
+def free_port():
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.bind(('127.0.0.1', 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
 
 
 class SwitchBase(EditorTestCase):
@@ -220,6 +260,114 @@ class ProtocolSwitch(SwitchBase):
         status, body = self.toggle('webrtc', True)
         self.assertEqual(status, 200, body)
         self.assertEqual(line_of(self.cfg(), 'webrtc'), 'yes')
+
+
+class TimeWaitIsNotInUse(SwitchBase):
+    """ops #2224: after a viewer disconnected, the port is only in TIME_WAIT for about 60 s. MediaMTX
+    still starts (Go sets SO_REUSEADDR), so the console must not say "already used by another program"."""
+
+    def setUp(self):
+        super().setUp()
+        self.real = test_download_pins.load_editor(self._tmp.name + '/real')
+        self.mod.listener_in_use = self.real.listener_in_use       # the real check, not the stub
+
+    def test_time_wait_is_free_for_every_way_of_asking(self):
+        port = make_time_wait()
+        for host in ('', '0.0.0.0', '127.0.0.1', '::'):
+            with self.subTest(host=host):
+                self.assertFalse(self.real.listener_in_use(port, 'tcp', host))
+        self.assertFalse(self.real.tcp_port_in_use(port))
+
+    def test_a_live_listener_of_every_kind_is_still_found(self):
+        def live(family, reuse, v6only=None, host=''):
+            s = socket.socket(family, socket.SOCK_STREAM)
+            if reuse:
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            if v6only is not None:
+                s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, v6only)
+            s.bind((host, 0))
+            s.listen(1)
+            return s
+        kinds = [('plain', lambda: live(socket.AF_INET, False)),
+                 ('reuseaddr (like Go)', lambda: live(socket.AF_INET, True)),
+                 ('loopback only', lambda: live(socket.AF_INET, True, host='127.0.0.1'))]
+        try:
+            socket.socket(socket.AF_INET6, socket.SOCK_STREAM).close()
+            kinds += [('dual-stack', lambda: live(socket.AF_INET6, True, 0, '::')),
+                      ('ipv6 only', lambda: live(socket.AF_INET6, True, 1, '::'))]
+        except OSError:
+            pass                                    # no IPv6 on this machine
+        for name, make in kinds:
+            with self.subTest(listener=name):
+                try:
+                    s = make()
+                except OSError:
+                    continue                        # this machine cannot make that kind
+                try:
+                    port = s.getsockname()[1]
+                    host = '127.0.0.1' if name == 'loopback only' else ''
+                    if name == 'ipv6 only':
+                        host = '::'
+                    self.assertTrue(self.real.listener_in_use(port, 'tcp', host))
+                finally:
+                    s.close()
+
+    def test_a_live_listener_on_a_port_that_also_has_time_wait_is_found(self):
+        port = make_time_wait()
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.bind(('127.0.0.1', port))
+        s.listen(1)
+        try:
+            self.assertTrue(self.real.listener_in_use(port, 'tcp', ''))
+        finally:
+            s.close()
+
+    def test_udp_is_not_shared(self):
+        a = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        a.bind(('', 0))
+        try:
+            self.assertTrue(self.real.listener_in_use(a.getsockname()[1], 'udp'))
+        finally:
+            a.close()
+
+    def test_every_tcp_switch_turns_on_over_time_wait(self):
+        """rtsp, rtmp, hls and webrtc: each TCP listener it opens has TIME_WAIT left on its port."""
+        fields = {'rtsp': ['rtspAddress'], 'rtmp': ['rtmpAddress'], 'hls': ['hlsAddress'],
+                  'webrtc': ['webrtcAddress', 'webrtcLocalTCPAddress']}
+        for protocol, keys in fields.items():
+            with self.subTest(protocol=protocol):
+                text = set_line(ubuntu_template(), protocol, 'no')
+                ports = {}
+                for key in keys:
+                    ports[key] = make_time_wait()
+                    text = set_line(text, key, ':%d' % ports[key])
+                if protocol == 'webrtc':
+                    text = set_line(text, 'webrtcLocalUDPAddress', ':%d' % free_port())
+                self.put(text)
+                status, body = self.toggle(protocol, True)
+                self.assertEqual(status, 200, body)
+                self.assertTrue(body['success'], body)
+                self.assertEqual(line_of(self.cfg(), protocol), 'yes')
+
+    def test_the_check_still_refuses_a_live_holder_next_to_time_wait(self):
+        text = set_line(ubuntu_template(), 'webrtc', 'no')
+        tw = make_time_wait()
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.bind(('', 0))
+        s.listen(1)
+        try:
+            text = set_line(text, 'webrtcAddress', ':%d' % tw)
+            text = set_line(text, 'webrtcLocalTCPAddress', ':%d' % s.getsockname()[1])
+            text = set_line(text, 'webrtcLocalUDPAddress', ':%d' % free_port())
+            self.put(text)
+            before = self.cfg()
+            status, body = self.toggle('webrtc', True)
+            self.assertEqual(status, 409, body)
+            self.assertIn('/tcp (webrtcLocalTCPAddress)', body['error'])
+            self.assertEqual(self.cfg(), before)
+        finally:
+            s.close()
 
 
 class InfraTakGoLiveHandoff(SwitchBase):

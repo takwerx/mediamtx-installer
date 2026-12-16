@@ -236,6 +236,31 @@ class WebRTCOverTCP(EditorTestCase):
             s.close()
         self.assertFalse(test_download_pins.load_editor(self._tmp.name + '/c').tcp_port_in_use(port))
 
+    def test_time_wait_on_the_port_does_not_refuse_the_option(self):
+        """ops #2224: a viewer just closed a session on the port, so it only holds TIME_WAIT sockets for
+        about 60 s. MediaMTX (Go, SO_REUSEADDR) still starts, so the tick must not be refused."""
+        from test_protocol_switch_ports import make_time_wait
+        port = make_time_wait()
+        real = test_download_pins.load_editor(self._tmp.name + '/d')
+        self.mod.tcp_port_in_use = real.tcp_port_in_use          # the real check, not the stub
+        self.mod.WEBRTC_TCP_PORT = str(port)
+        self.put(UBUNTU.format(webrtc='no', tcp="''"))
+        msg = self.save('no', 'yes')
+        self.assertNotIn('already used', msg)
+        self.assertEqual(line_of(self.cfg(), 'webrtcLocalTCPAddress'), ':%d' % port)
+        # A live listener on that port is still refused.
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.bind(('', 0))
+        s.listen(1)
+        try:
+            self.mod.WEBRTC_TCP_PORT = str(s.getsockname()[1])
+            self.put(UBUNTU.format(webrtc='no', tcp="''"))
+            before = self.cfg()
+            self.assertIn('already used by another program', self.save('no', 'yes'))
+            self.assertEqual(self.cfg(), before)
+        finally:
+            s.close()
+
     # --- the WebRTC switch -----------------------------------------------------------------------
 
     def toggle(self, enabled):
