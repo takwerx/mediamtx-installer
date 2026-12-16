@@ -17,9 +17,12 @@ What is checked:
     put back, MediaMTX restarted, and the switch reports the failure instead of success. The firewall
     is not changed.
   - On infra-TAK (ops #2123, #2266) CloudTAK Go Live holds 8189 until infra-TAK sees `webrtc: yes` in
-    mediamtx.yml and moves Go Live to 8190. There the switch writes `webrtc: yes`, waits for 8189 to be
-    free, and only then restarts MediaMTX. If 8189 stays held, the file goes back and MediaMTX is never
-    restarted. Any other port in the way is refused at once, as on any box.
+    mediamtx.yml (or the signal file `mediamtx-webrtc-wanted`) and moves Go Live to 8190. There the
+    switch makes the signal file, waits for 8189 to be free, writes `webrtc: yes` and restarts MediaMTX.
+    An infra-TAK that ignores the signal file gets `webrtc: yes` after 30 s, but with MediaMTX stopped
+    first: MediaMTX reloads its file by itself and exits when 8189 is held (ops #2224). It starts again
+    when 8189 is free, or at once on the old file when it never is. Any other port in the way is
+    refused at once, as on any box.
   - The WebRTC firewall rule follows webrtcLocalUDPAddress, so a box that moved WebRTC off 8189
     opens the port MediaMTX really uses.
 
@@ -29,6 +32,7 @@ Proof that it fails without the change: MTX_EDITOR_UNDER_TEST=/path/to/old/media
 import os
 import re
 import socket
+import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -225,12 +229,31 @@ class InfraTakGoLiveHandoff(SwitchBase):
         super().setUp()
         self.mod.infra_tak_unit = lambda: True
         self.polls = []      # what infra-TAK could see at each look: (webrtc in mediamtx.yml, signal file there)
+        self.unit = ['active']          # MediaMTX as systemd sees it
+        self.systemctl = []             # stop / start calls
+        self.unit_polls = []            # (webrtc in mediamtx.yml, MediaMTX state) at each look at 8189
+        self.stop_fails = False
+
+        def systemctl(action):
+            self.systemctl.append(action)
+            if action == 'stop' and self.stop_fails:
+                return subprocess.CompletedProcess(['systemctl'], 1, b'', b'Access denied')
+            self.unit[0] = 'active' if action == 'start' else 'inactive'
+            return subprocess.CompletedProcess(['systemctl'], 0, b'', b'')
+        self.mod.mtx_systemctl = systemctl
+
+        def restart(*a, **k):
+            self.restarts.append('restart')
+            self.unit[0] = 'active'
+        self.mod.mtx_restart_checked = restart
+        self.mod.mtx_restart_warning = lambda *a, **k: restart() or ''
 
         def held_until(polls_left):
             def in_use(port, kind='tcp', host=''):
                 if (str(port), kind) != ('8189', 'udp'):
                     return (str(port), kind) in self.held
                 self.polls.append((line_of(self.cfg(), 'webrtc'), self.wanted()))
+                self.unit_polls.append((line_of(self.cfg(), 'webrtc'), self.unit[0]))
                 return len(self.polls) <= polls_left
             return in_use
         self.held_until = held_until
@@ -268,17 +291,83 @@ class InfraTakGoLiveHandoff(SwitchBase):
         self.assertEqual(status, 200, body)
         self.assertEqual(self.polls[1][0], 'yes')
 
-    def test_go_live_never_moves_file_goes_back_and_mediamtx_is_not_restarted(self):
+    # --- an infra-TAK that ignores the signal file (ops #2224) ------------------------------------
+
+    def test_flag_in_mediamtx_yml_never_meets_a_running_mediamtx_while_go_live_holds_8189(self):
+        signal_polls = int(self.mod.WEBRTC_HANDOFF_SIGNAL_WAIT // self.mod.WEBRTC_HANDOFF_STEP) + 1
+        self.mod.listener_in_use = self.held_until(signal_polls + 3)
+        status, body = self.toggle('webrtc', True)
+        self.assertEqual(status, 200, body)
+        yes_polls = [p for p in self.unit_polls if p[0] == 'yes']
+        self.assertTrue(yes_polls)                          # the older infra-TAK did see the flag
+        # MediaMTX reloads mediamtx.yml by itself: with `webrtc: yes` in it and 8189 held it exits and
+        # systemd restarts it in a loop. So it must be stopped for every look that sees the flag.
+        self.assertEqual({p[1] for p in yes_polls}, {'inactive'}, self.unit_polls)
+        self.assertEqual(self.systemctl, ['stop'])
+        self.assertEqual(self.unit, ['active'])             # started again by the restart
+        self.assertEqual(self.restarts, ['restart'])
+
+    def test_no_stop_when_go_live_moves_on_the_signal_file(self):
+        self.mod.listener_in_use = self.held_until(4)
+        status, body = self.toggle('webrtc', True)
+        self.assertEqual(status, 200, body)
+        self.assertEqual(self.systemctl, [])
+
+    def test_no_stop_when_mediamtx_was_not_running(self):
+        self.mod.mtx_unit_state = lambda: 'inactive'
+        signal_polls = int(self.mod.WEBRTC_HANDOFF_SIGNAL_WAIT // self.mod.WEBRTC_HANDOFF_STEP) + 1
+        self.mod.listener_in_use = self.held_until(signal_polls + 3)
+        status, body = self.toggle('webrtc', True)
+        self.assertEqual(status, 200, body)
+        self.assertEqual(self.systemctl, [])
+
+    def test_stop_refused_changes_nothing(self):
+        self.stop_fails = True
+        self.mod.listener_in_use = self.held_until(10 ** 6)
+        before = self.cfg()
+        status, body = self.toggle('webrtc', True)
+        self.assertEqual(status, 500)
+        self.assertIn('Could not pause MediaMTX', body['error'])
+        self.assertIn('Nothing was changed', body['error'])
+        self.assertEqual(self.cfg(), before)
+        self.assertFalse(self.wanted())
+        self.assertEqual(self.unit, ['active'])
+        self.assertEqual(self.fw, [])
+
+    def test_error_while_paused_starts_mediamtx_again(self):
+        self.mod.listener_in_use = self.held_until(10 ** 6)
+        real, calls = self.mod.wait_for_ports_free, []
+
+        def wait(*a, **k):
+            calls.append(1)
+            if len(calls) == 2:           # the second wait runs while MediaMTX is stopped
+                raise RuntimeError('boom')
+            return real(*a, **k)
+        self.mod.wait_for_ports_free = wait
+        status, body = self.toggle('webrtc', True)
+        self.assertEqual(status, 500)
+        self.assertEqual(self.systemctl, ['stop', 'start'])
+        self.assertEqual(self.unit, ['active'])             # never left stopped
+        self.assertFalse(self.wanted())
+
+    def test_go_live_never_moves_file_goes_back_and_mediamtx_runs_again_at_once(self):
         self.mod.listener_in_use = self.held_until(10 ** 6)
         before = self.cfg()
         status, body = self.toggle('webrtc', True)
         self.assertEqual(status, 409)
         self.assertIn('CloudTAK Go Live still holds port 8189', body['error'])
         self.assertIn('Update infra-TAK', body['error'])
-        self.assertIn('MediaMTX kept running', body['error'])
+        self.assertIn('wait two minutes', body['error'])
+        # The text says what happened to MediaMTX: paused for the wait, running again.
+        self.assertIn('MediaMTX was paused for up to 60 seconds', body['error'])
+        self.assertIn('running again with the old settings', body['error'])
+        self.assertNotIn('kept running', body['error'])
         self.assertEqual(self.cfg(), before)
         self.assertFalse(self.wanted())                     # Go Live may go back to 8189
-        self.assertEqual(self.restarts, [])
+        self.assertEqual(self.systemctl, ['stop'])
+        self.assertEqual(self.restarts, ['restart'])        # started again on the old file, once
+        self.assertEqual(self.unit, ['active'])
+        self.assertEqual({p[1] for p in self.unit_polls if p[0] == 'yes'}, {'inactive'})
         self.assertEqual(self.fw, [])
         self.assertLessEqual(len(self.polls), int(self.mod.WEBRTC_HANDOFF_WAIT // self.mod.WEBRTC_HANDOFF_STEP) + 3)
 
