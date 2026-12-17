@@ -17547,7 +17547,14 @@ def listener_in_use(port, kind='tcp', host=''):
 
     `host` is the address MediaMTX would listen on ('' = every address). A test bind that fails
     with EADDRINUSE is the same failure MediaMTX would hit; any other error (no permission for a
-    port below 1024, no IPv6) proves nothing and counts as free."""
+    port below 1024, no IPv6) proves nothing and counts as free.
+
+    TCP test sockets set SO_REUSEADDR, as MediaMTX's own (Go) listeners do. Without it Linux
+    refuses a bind on a port that only has TIME_WAIT sockets left (about 60 s after a viewer or
+    publisher closed a connection the server side closed first) and the console said "port in
+    use" for a port nothing listened on (ops #2224). A live listener still fails the bind. UDP
+    has no TIME_WAIT, and SO_REUSEADDR on UDP would let a second socket share the port, so UDP
+    stays as it was."""
     import errno
     sock_type = socket.SOCK_DGRAM if kind == 'udp' else socket.SOCK_STREAM
     if host and host not in ('0.0.0.0', '::'):
@@ -17561,6 +17568,8 @@ def listener_in_use(port, kind='tcp', host=''):
         except OSError:
             continue
         try:
+            if sock_type == socket.SOCK_STREAM:
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             if family == socket.AF_INET6:
                 s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
             s.bind((bind_host, int(port)))
