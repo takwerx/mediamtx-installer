@@ -319,7 +319,11 @@ class TimeWaitIsNotInUse(SwitchBase):
         s.bind(('127.0.0.1', port))
         s.listen(1)
         try:
-            self.assertTrue(self.real.listener_in_use(port, 'tcp', ''))
+            self.assertTrue(self.real.listener_in_use(port, 'tcp', '127.0.0.1'))
+            if sys.platform.startswith('linux'):
+                # A wildcard bind next to a loopback listener is refused on Linux (the servers we
+                # ship on); macOS allows it, so this line is checked on Linux only.
+                self.assertTrue(self.real.listener_in_use(port, 'tcp', ''))
         finally:
             s.close()
 

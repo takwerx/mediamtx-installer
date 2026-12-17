@@ -227,7 +227,9 @@ class WebRTCOverTCP(EditorTestCase):
 
     def test_port_check_sees_a_real_listener(self):
         s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        s.bind(('127.0.0.1', 0))
+        # Every address, like MediaMTX: a wildcard probe next to a loopback-only listener is refused
+        # on Linux but allowed on macOS, so a loopback listener would make this test OS-dependent.
+        s.bind(('', 0))
         s.listen(1)
         port = s.getsockname()[1]
         try:
