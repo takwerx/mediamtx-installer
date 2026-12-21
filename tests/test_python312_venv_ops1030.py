@@ -312,7 +312,8 @@ class VenvPinsTest(unittest.TestCase):
             text = f.read()
         in_file = {m.group(1).lower(): m.group(2) for m in re.finditer(r'(?m)^([A-Za-z0-9_.-]+)==(\S+) \\$', text)}
         self.assertEqual(self.m.VENV_PINS, in_file,
-                         'VENV_PINS in the editor must list exactly the versions in requirements.txt')
+                         'VENV_PINS in the editor must list exactly the versions in requirements.txt. '
+                         'Run: python3 scripts/sync_venv_pins.py (ops #2213)')
 
     def test_ubuntu_venv_with_old_libraries_is_rebuilt(self):
         # The #1129 case: Python 3.10 or 3.12, no dnf, urllib3 2.6.3 / requests 2.32.5 / certifi 2026.10.23.

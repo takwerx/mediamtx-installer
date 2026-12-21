@@ -40,8 +40,10 @@ updates:
       # because a console Update brings only that file. Dependabot edits requirements.txt and not
       # VENV_PINS, so each of its PRs went red on test_the_pins_in_the_editor_match_requirements_txt
       # (PR 131, idna). Move these by hand: change the version in requirements.txt (with its hashes)
-      # and in VENV_PINS in the same PR. A security update is not limited by this file; when one goes
-      # red the same way, change VENV_PINS on its branch. psutil is not in VENV_PINS, so it stays
+      # and in VENV_PINS in the same PR (python3 scripts/sync_venv_pins.py does the VENV_PINS part).
+      # Dependabot reads this file from main, so the list works only once a release has put it on main
+      # (PR 145, urllib3, opened after it was on dev). A security update is not limited by this file;
+      # when one goes red the same way, close it and bump by hand. psutil is not in VENV_PINS, so it stays
       # open to Dependabot. tests/test_dependabot_venv_pins_ops2213.py keeps this list in step
       # with VENV_PINS (ops #2213).
       - dependency-name: "flask"

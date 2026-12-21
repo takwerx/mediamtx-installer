@@ -14874,7 +14874,8 @@ VENV_REFRESH_STATE = '/opt/mediamtx-webeditor/venv_refresh.json'
 VENV_REFRESH_MIN_PYTHON = (3, 10)
 VENV_REFRESH_RETRY_SECONDS = 24 * 3600
 # The versions in config-editor/requirements.txt. They live here too because a console update
-# brings only this file. A test fails when the two lists differ, so bump both together.
+# brings only this file. A test fails when the two lists differ, so bump both together:
+# python3 scripts/sync_venv_pins.py rewrites this block from requirements.txt (ops #2213).
 VENV_PINS = {
     'flask': '3.1.3',
     'jinja2': '3.1.6',
@@ -14888,7 +14889,7 @@ VENV_PINS = {
     'itsdangerous': '2.2.0',
     'requests': '2.34.2',
     'ruamel.yaml': '0.19.1',
-    'urllib3': '2.8.0',
+    'urllib3': '2.8.1',
 }
 
 
