@@ -10068,6 +10068,49 @@ def get_backups():
     except:
         return []
 
+def write_config_text_atomic(text, path=None):
+    """Replace the config file with `text` so a reader sees the old file or the new one, never half.
+
+    MediaMTX watches the folder of mediamtx.yml and reloads on a write or a create of that name
+    (confwatcher.go, v1.22.1). A write in place empties the file first, so a reload that starts in
+    that moment reads defaults (ops #2635: every publish on an unnamed path got 400 until the next
+    reload). So: write a temp file in the same folder, copy the owner and mode, then rename it onto
+    the name. A temp file has another name, so it starts no reload; the rename does, once.
+    When the folder is not writable for us, or the rename is refused (a bind-mounted file), fall back
+    to the old write in place: a config that is changed in place beats a config that is not changed."""
+    target = os.path.realpath(path or CONFIG_FILE)   # a symlinked mediamtx.yml stays a symlink
+    tmp = os.path.join(os.path.dirname(target), '.' + os.path.basename(target) + '.%d.new' % os.getpid())
+    try:
+        try:
+            st = os.stat(target)
+        except FileNotFoundError:
+            st = None
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, 'w') as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        if st is not None:
+            os.chmod(tmp, st.st_mode & 0o7777)
+            try:
+                os.chown(tmp, st.st_uid, st.st_gid)
+            except OSError:
+                pass   # not root: the new file keeps our owner
+            if shutil.which('chcon'):   # SELinux (Rocky): same label as the file it replaces
+                subprocess.run(['chcon', '--reference=' + target, tmp], capture_output=True, timeout=5)
+        os.replace(tmp, target)
+        return 'atomic'
+    except Exception as e:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        print(f"WARNING: could not replace {target} through a temp file ({e}); writing it in place", flush=True)
+    with open(target, 'w') as f:
+        f.write(text)
+    return 'in place'
+
+
 def backup_config_file(reason):
     """Copy mediamtx.yml into BACKUP_DIR so it shows up under Restore.
 
@@ -19407,8 +19450,7 @@ def patch_legacy_live_path(config_file=None):
     new_text, changed = strip_legacy_live_path(text)
     if changed:
         backup_config_file('removing the legacy FFmpeg live/ path')
-        with open(config_file, 'w') as f:
-            f.write(new_text)
+        write_config_text_atomic(new_text, config_file)
         print("✓ Removed legacy FFmpeg ~^live/(.+)$ path from mediamtx.yml (no longer needed with MPEG-TS demuxing)")
 
 
@@ -19431,8 +19473,28 @@ def patch_rtsp_demux_default(config_file=None, version=None):
     new_text = add_rtsp_demux_default(text, version or mtx_binary_version())
     if new_text != text:
         backup_config_file('the rtspDemuxMpegts auto-patch')
-        with open(config_file, 'w') as f:
-            f.write(new_text)
+        write_config_text_atomic(new_text, config_file)
+        print("✓ Added rtspDemuxMpegts: true to pathDefaults (MPEG-TS unwrapping for RTSP sources)")
+
+
+def patch_startup_config(config_file=None, version=None):
+    """The two start-up text patches above in ONE write of mediamtx.yml (ops #2635).
+
+    MediaMTX ignores a change that comes within 1 second of its last reload (confwatcher.go,
+    v1.22.1), so two writes back to back can leave it on the config from before the second one.
+    One read, both edits, one atomic write, one reload."""
+    config_file = config_file or CONFIG_FILE
+    with open(config_file, 'r') as f:
+        text = f.read()
+    new_text, removed = strip_legacy_live_path(text)
+    new_text = add_rtsp_demux_default(new_text, version or mtx_binary_version())
+    if new_text == text:
+        return
+    backup_config_file('the start-up auto-patches')
+    write_config_text_atomic(new_text, config_file)
+    if removed:
+        print("✓ Removed legacy FFmpeg ~^live/(.+)$ path from mediamtx.yml (no longer needed with MPEG-TS demuxing)")
+    if 'rtspDemuxMpegts' in new_text and 'rtspDemuxMpegts' not in text:
         print("✓ Added rtspDemuxMpegts: true to pathDefaults (MPEG-TS unwrapping for RTSP sources)")
 
 
@@ -19459,8 +19521,7 @@ if __name__ == '__main__':
         if "ips: ['127.0.0.1']" in content and "::1" not in content:
             content = content.replace("ips: ['127.0.0.1']", "ips: ['127.0.0.1', '::1']", 1)
             backup_config_file('the IPv6 loopback auto-patch')
-            with open(CONFIG_FILE, 'w') as f:
-                f.write(content)
+            write_config_text_atomic(content)
             print("✓ Patched mediamtx.yml: Added IPv6 loopback (::1) to localhost API user")
             # Restart MediaMTX to pick up the change
             mtx_systemctl('restart')
@@ -19468,20 +19529,17 @@ if __name__ == '__main__':
     except Exception as e:
         print(f"Warning: Could not auto-patch IPv6 loopback: {e}")
 
-    # Auto-patch: remove our own old FFmpeg /live re-publish default and its leftovers (ops #1316:
-    # only that exact default; a path the operator wrote is left alone).
+    # Auto-patches, in one write of mediamtx.yml (ops #2635: MediaMTX can read a file that is half
+    # written, and drops a change that comes within 1 second of its last reload):
+    #  - remove our own old FFmpeg /live re-publish default and its leftovers (ops #1316: only that
+    #    exact default; a path the operator wrote is left alone),
+    #  - enable rtspDemuxMpegts under pathDefaults, on MediaMTX versions that have the key (v1.17.0
+    #    and later). Without it, RTSP sources wrapping H264 in MPEG-TS show as "1 track (MPEG-TS)"
+    #    and HLS playback fails.
     try:
-        patch_legacy_live_path()
+        patch_startup_config()
     except Exception as e:
-        print(f"Warning: Could not remove legacy FFmpeg path: {e}")
-
-    # Auto-patch: enable rtspDemuxMpegts under pathDefaults, on MediaMTX versions that have the
-    # key (v1.17.0 and later). Without it, RTSP sources wrapping H264 in MPEG-TS show as
-    # "1 track (MPEG-TS)" and HLS playback fails.
-    try:
-        patch_rtsp_demux_default()
-    except Exception as e:
-        print(f"Warning: Could not add rtspDemuxMpegts: {e}")
+        print(f"Warning: Could not apply the start-up patches to mediamtx.yml: {e}")
 
     # Detect infra-TAK LDAP overlay
     overlay_file = '/opt/mediamtx-webeditor/mediamtx_ldap_overlay.py'
