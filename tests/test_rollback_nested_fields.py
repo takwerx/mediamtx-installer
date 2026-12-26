@@ -195,6 +195,32 @@ class RollbackFlowTest(unittest.TestCase):
         self.assertIn('  record: no', config)                        # the rest of the config is untouched
         self.assertNotIn('alwaysAvailableRecorded', config)
 
+    def test_a_fresh_v123_rocky_config_with_nine_ui_keys_rolls_back(self):
+        """ops #2586: the Rocky config copied from MediaMTX 1.23.0's own default holds nine ui* keys.
+        1.22.1 names one unknown field per start, so five tries were not enough: Rollback gave up on a box
+        installed since 1.23.0. Order and names are the ones a Rocky 9 box reported."""
+        ui_keys = ['uiServerKey', 'uiLiveProtocol', 'uiAllStreamsRows', 'uiServerCert', 'ui',
+                   'uiHost', 'uiAddress', 'uiViews', 'uiAllStreamsCols']
+        self.write_config('logLevel: info\nreadTimeout: 17s\n' + ''.join('%s: x\n' % k for k in ui_keys)
+                          + 'paths:\n  keepme:\n    source: publisher\n')
+
+        def journal(config):
+            for k in ui_keys:
+                if '\n%s:' % k in config:
+                    return 'ERR: json: unknown field "%s"\n' % k
+            return ''
+
+        r = self.post(journal=journal)
+        body = r.get_json()
+        self.assertEqual(r.status_code, 200, body)
+        self.assertEqual(body['fields_removed'], ui_keys)
+        self.assertEqual(self.installed(), 'v1.20.0')
+        self.assertTrue(self.active)
+        config = self.config()
+        self.assertIn('readTimeout: 17s', config)                    # the operator's settings stay
+        self.assertIn('keepme', config)
+        self.assertNotIn('ui', [l.split(':')[0] for l in config.splitlines()])
+
     def test_if_the_old_version_still_cannot_start_the_newer_one_is_put_back(self):
         r = self.post(journal=lambda config: 'ERR: something else is wrong\n')
         body = r.get_json()
