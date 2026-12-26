@@ -16644,7 +16644,9 @@ def rollback_mediamtx():
         
         # Try to start — if it fails, auto-fix unknown fields
         fields_removed = []
-        max_fix_attempts = 5
+        # MediaMTX names ONE unknown field per start. A Rocky config copied from 1.23.0's own default holds
+        # nine ui* keys (ops #2586), so five tries were not enough; a field that cannot be found still ends it at once.
+        max_fix_attempts = 30
 
         def give_up(reason):
             """The older binary cannot run this config: put back the newer binary and the
