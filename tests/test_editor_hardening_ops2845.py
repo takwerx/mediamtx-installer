@@ -389,7 +389,9 @@ class UpgradeWorkFolderTest(audit.HostCase):
         self.assertTrue(self.installed_from)
         for src in self.installed_from:
             self.assertNotIn('/mediamtx_upgrade/', src)
-            self.assertFalse(src.startswith('/tmp/mediamtx_upgrade'), src)
+            # The old fixed folder was exactly /tmp/mediamtx_upgrade. The new one is
+            # /tmp/mediamtx_upgrade_<random> on Linux, so test for the old folder only.
+            self.assertFalse(src.startswith('/tmp/mediamtx_upgrade/'), src)
 
     def test_the_folder_is_removed_after_a_failed_upgrade_too(self):
         self.host.set_installed('v1.15.0')
