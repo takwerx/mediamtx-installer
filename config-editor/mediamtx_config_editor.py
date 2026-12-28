@@ -18,6 +18,7 @@ import subprocess
 import time
 from datetime import datetime, timedelta
 import secrets
+import hashlib
 import hmac
 import threading
 import ipaddress
@@ -1835,11 +1836,23 @@ def _read_users_quietly():
     except (OSError, ValueError):
         return None
 
+_stamp_cache = {}
+_STAMP_ROUNDS = 100000
+
 def _password_stamp(stored_password):
     """Short tag of the stored password. It changes when the password changes. It reveals nothing
-    useful: it is a keyed hash and the key stays in this process."""
+    useful: it is a slow keyed hash (PBKDF2) and the key stays in this process. The slow hash runs once for
+    each stored value: the result is kept in memory, so a request costs a dictionary lookup."""
     key = app.secret_key.encode() if isinstance(app.secret_key, str) else app.secret_key
-    return hmac.new(key, str(stored_password or '').encode('utf-8'), 'sha256').hexdigest()[:24]
+    stored = str(stored_password or '')
+    cache_key = (key, stored)
+    stamp = _stamp_cache.get(cache_key)
+    if stamp is None:
+        stamp = hashlib.pbkdf2_hmac('sha256', stored.encode('utf-8'), key, _STAMP_ROUNDS).hex()[:24]
+        if len(_stamp_cache) >= 256:
+            _stamp_cache.clear()
+        _stamp_cache[cache_key] = stamp
+    return stamp
 
 def start_local_session(username, role):
     """Record a console sign-in. Call it after authenticate_user() so a legacy plain-text password has been
