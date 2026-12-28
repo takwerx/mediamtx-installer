@@ -8212,6 +8212,7 @@ HTML_TEMPLATE = '''
             // Start conversion and download
             fetch(`/api/recordings/convert-mp4/${filename}`)
                 .then(response => {
+                    if (response.status === 429) throw new Error('Two MP4 downloads are being prepared already. Wait for one to finish, then try again.');
                     if (!response.ok) throw new Error('Conversion failed');
                     return response.blob();
                 })
@@ -9234,12 +9235,15 @@ HTML_TEMPLATE = '''
                 startDashboardRefresh();
             }
             
+            {% if role == 'admin' %}
             // Stagger status checks to avoid overwhelming the backend
+            // (admin tabs only: the viewer page has none of these controls)
             setTimeout(loadPublicAccessStatus, 100);
             setTimeout(loadTestStreamViewerStatus, 300);
             setTimeout(loadSRTPassphraseStatus, 500);
             setTimeout(loadProtocolStatuses, 700);
             setTimeout(loadMediaMTXUsers, 900);
+            {% endif %}
         });
         
         // === THEME / STYLING FUNCTIONS ===
@@ -11504,7 +11508,7 @@ def api_revoke_stream_key():
 
 
 @app.route('/api/mediamtx/users')
-@login_required
+@admin_api_required
 def api_get_mediamtx_users():
     """Get list of MediaMTX authorized users (excludes localhost exemption and hidden teststream viewer)"""
     
@@ -12221,7 +12225,7 @@ def save_hls():
         return redirect(f'/?message={quote(flash_failure("HLS settings were not saved", e))}&message_type=danger&tab={tab}')
 
 @app.route('/get_yaml')
-@login_required
+@admin_api_required
 def get_yaml():
     """Get current YAML content"""
     try:
@@ -12323,7 +12327,7 @@ def save_yaml():
         return redirect(f'/?message={quote(flash_failure("The YAML text is valid but was not saved", e))}&message_type=danger&tab={tab}')
 
 @app.route('/validate_yaml', methods=['POST'])
-@login_required
+@admin_required
 def validate_yaml():
     yaml_content = request.form.get('yaml_content')
 
@@ -12397,8 +12401,12 @@ def restore_backup(backup_name):
     except Exception as e:
         return redirect(f'/?message={quote(flash_failure("The backup was not restored", e))}&message_type=danger&tab={tab}')
 
+# Live log views open at one time. Each one holds a journalctl process until its page closes.
+LOG_STREAM_MAX = 8
+LOG_STREAM_SLOTS = threading.BoundedSemaphore(LOG_STREAM_MAX)
+
 @app.route('/stream_logs')
-@login_required
+@admin_api_required
 def stream_logs():
     """Stream MediaMTX logs in real-time using Server-Sent Events.
 
@@ -12427,12 +12435,13 @@ def stream_logs():
             universal_newlines=True,
             bufsize=1
         )
-        # Say something immediately: a response that sends nothing is what a proxy
-        # kills, and what leaves the pane blank with no explanation.
-        yield ": open\n\n"
         _open = [process.stdout, process.stderr]
         _last = _t.monotonic()
         try:
+            # Say something immediately: a response that sends nothing is what a proxy
+            # kills, and what leaves the pane blank with no explanation.
+            # (Inside the try: a page that closes right here must stop journalctl too.)
+            yield ": open\n\n"
             while True:
                 # NOTE: a closed pipe stays permanently "ready" in select(), so a stream
                 # that has hit EOF must be dropped from the set -- otherwise the loop
@@ -12470,11 +12479,21 @@ def stream_logs():
             except Exception:
                 pass
     
-    return app.response_class(generate(), mimetype='text/event-stream')
+    def limited():
+        # The slot is taken when the answer starts to go out, so an answer that is never read holds none.
+        if not LOG_STREAM_SLOTS.acquire(blocking=False):
+            yield "data: [log viewer] Too many log views are open. Close one and try again.\n\n"
+            return
+        try:
+            yield from generate()
+        finally:
+            LOG_STREAM_SLOTS.release()
+
+    return app.response_class(limited(), mimetype='text/event-stream')
 
 
 @app.route('/api/yaml/content')
-@login_required
+@admin_api_required
 def api_yaml_content():
     """Get current YAML content"""
     try:
@@ -12489,7 +12508,7 @@ if not os.path.exists(TEST_VIDEO_DIR):
     os.makedirs(TEST_VIDEO_DIR)
 
 @app.route('/api/test/upload', methods=['POST'])
-@login_required
+@admin_api_required
 def upload_test_video():
     """Upload test video (admin only)"""
     if session.get('role') != 'admin':
@@ -12511,7 +12530,7 @@ def upload_test_video():
         return jsonify({'success': False, 'error': str(e)}), 500
 
 @app.route('/api/test/files')
-@login_required
+@admin_api_required
 def list_test_files():
     """List test files"""
     try:
@@ -12529,7 +12548,7 @@ def list_test_files():
         return jsonify({'error': str(e)}), 500
 
 @app.route('/api/test/delete/<filename>', methods=['POST'])
-@login_required
+@admin_api_required
 def delete_test_file(filename):
     """Delete test file (admin only)"""
     if session.get('role') != 'admin':
@@ -12551,7 +12570,7 @@ def delete_test_file(filename):
         return jsonify({'success': False, 'error': str(e)}), 500
 
 @app.route('/api/test/optimize/<filename>', methods=['POST'])
-@login_required
+@admin_api_required
 def optimize_test_file(filename):
     """Optimize test file with FFmpeg for better compatibility (admin only)"""
     if session.get('role') != 'admin':
@@ -12790,6 +12809,28 @@ def _preflight_remote_target(host, port, protocol, timeout=6):
     finally:
         s.close()
 
+
+# A remote push target is a host name or an IPv4 address: letters, numbers, dots, dashes and
+# underscores, starting with a letter or a number, 253 characters at most (ops #2819). An IPv6
+# address in square brackets is taken too. The host goes into a URL and a command line, so
+# anything else (a space, a slash, a quote, an @) is refused.
+REMOTE_PUSH_HOST_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,252}|\[[0-9A-Fa-f:.]{2,45}\]')
+REMOTE_PUSH_HOST_ERROR = ('Host/IP can only have letters, numbers, dots, dashes and underscores '
+                          '(for example 203.0.113.10 or video.example.com). '
+                          'Put an IPv6 address in square brackets.')
+REMOTE_PUSH_PORT_ERROR = 'Port must be a number between 1 and 65535'
+
+
+def remote_push_host_ok(host):
+    """True when `host` is a plain host name, an IPv4 address or [IPv6 address] (see REMOTE_PUSH_HOST_RE)."""
+    return isinstance(host, str) and REMOTE_PUSH_HOST_RE.fullmatch(host) is not None
+
+
+def remote_push_port_ok(port):
+    """True when `port` is the text of a whole number from 1 to 65535."""
+    return isinstance(port, str) and port.isascii() and port.isdigit() and len(port) <= 5 and 1 <= int(port) <= 65535
+
+
 def srt_passphrase_args(passphrase):
     """ffmpeg arguments that carry an SRT passphrase (ops #1869).
 
@@ -12816,7 +12857,7 @@ def log_safe_path_defaults(config):
     return safe
 
 @app.route('/api/test/stream/start/<filename>', methods=['POST'])
-@login_required
+@admin_api_required
 def start_test_stream(filename):
     """Start streaming test file"""
     global test_stream_process, test_stream_filename
@@ -12831,10 +12872,12 @@ def start_test_stream(filename):
                 test_stream_process.wait()
             test_stream_process = None
         
-        filepath = os.path.join(TEST_VIDEO_DIR, filename)
-        if not os.path.exists(filepath):
+        # Only a file the Test Streams list shows can play: a .ts file in the test video folder.
+        if not filename.endswith('.ts') or not os.path.isdir(TEST_VIDEO_DIR) \
+                or filename not in os.listdir(TEST_VIDEO_DIR):
             return jsonify({'success': False, 'error': 'File not found'}), 404
-        
+        filepath = os.path.join(TEST_VIDEO_DIR, filename)
+
         # Read SRT passphrase from config (from pathDefaults)
         config = load_config()
         srt_passphrase = ''
@@ -12874,7 +12917,7 @@ def start_test_stream(filename):
         return jsonify({'success': False, 'error': str(e)}), 500
 
 @app.route('/api/test/stream/stop', methods=['POST'])
-@login_required
+@admin_api_required
 def stop_test_stream():
     """Stop streaming test file"""
     global test_stream_process, test_stream_filename
@@ -12898,7 +12941,7 @@ def stop_test_stream():
         return jsonify({'success': False, 'error': str(e)}), 500
 
 @app.route('/api/test/stream/status')
-@login_required
+@admin_api_required
 def get_test_stream_status():
     """Get current streaming status"""
     global test_stream_process, test_stream_filename
@@ -12911,7 +12954,7 @@ def get_test_stream_status():
 
 
 @app.route('/api/test/remote/start', methods=['POST'])
-@login_required
+@admin_api_required
 def start_remote_push():
     """Push an uploaded test file to a REMOTE server via RTSP or SRT.
 
@@ -12947,8 +12990,12 @@ def start_remote_push():
             return jsonify({'success': False, 'error': 'Protocol must be rtsp or srt'}), 400
         if not host:
             return jsonify({'success': False, 'error': 'Host/IP is required'}), 400
-        if not port.isdigit() or not (1 <= int(port) <= 65535):
-            return jsonify({'success': False, 'error': 'Port must be a number between 1 and 65535'}), 400
+        if not remote_push_port_ok(port):
+            return jsonify({'success': False, 'error': REMOTE_PUSH_PORT_ERROR}), 400
+        # Checked before the pre-flight, so the console never looks up or connects to
+        # a target that is not a plain host name or an IP address.
+        if not remote_push_host_ok(host):
+            return jsonify({'success': False, 'error': REMOTE_PUSH_HOST_ERROR}), 400
 
         # --- Pre-flight: name resolution + reachability ---
         # Done BEFORE stopping the current push, so a typo'd target doesn't kill a
@@ -13174,7 +13221,7 @@ def start_remote_push():
 
 
 @app.route('/api/test/remote/stop', methods=['POST'])
-@login_required
+@admin_api_required
 def stop_remote_push():
     """Stop the remote-push FFmpeg process"""
     global remote_push_process, remote_push_target, remote_push_log_handle
@@ -13203,7 +13250,7 @@ def stop_remote_push():
 
 
 @app.route('/api/test/remote/status')
-@login_required
+@admin_api_required
 def get_remote_push_status():
     """Get current remote-push status.
 
@@ -13274,14 +13321,14 @@ def get_remote_push_status():
 
 
 @app.route('/api/test/remote/profiles', methods=['GET'])
-@login_required
+@admin_api_required
 def list_remote_push_profiles():
     """List saved remote-target profiles"""
     return jsonify({'profiles': load_remote_push_profiles()})
 
 
 @app.route('/api/test/remote/profiles/save', methods=['POST'])
-@login_required
+@admin_api_required
 def save_remote_push_profile():
     """Save (create or overwrite) a remote-target profile by name"""
     try:
@@ -13296,11 +13343,20 @@ def save_remote_push_profile():
         if protocol not in ('rtsp', 'srt'):
             return jsonify({'success': False, 'error': 'Protocol must be rtsp or srt'}), 400
 
+        # A profile may be saved with no host or port yet (as before). A value that is
+        # set must be one that Start accepts, so a saved profile cannot hold a bad target.
+        host = str(data.get('host') or '').strip()
+        port = str(data.get('port') or '').strip()
+        if host and not remote_push_host_ok(host):
+            return jsonify({'success': False, 'error': REMOTE_PUSH_HOST_ERROR}), 400
+        if port and not remote_push_port_ok(port):
+            return jsonify({'success': False, 'error': REMOTE_PUSH_PORT_ERROR}), 400
+
         profiles = load_remote_push_profiles()
         profiles[name] = {
             'protocol': protocol,
-            'host': (data.get('host') or '').strip(),
-            'port': str(data.get('port') or '').strip(),
+            'host': host,
+            'port': port,
             'path': (data.get('path') or '').strip(),
             'username': (data.get('username') or '').strip(),
             'password': data.get('password') or '',
@@ -13316,7 +13372,7 @@ def save_remote_push_profile():
 
 
 @app.route('/api/test/remote/profiles/delete', methods=['POST'])
-@login_required
+@admin_api_required
 def delete_remote_push_profile():
     """Delete a saved remote-target profile by name"""
     try:
@@ -13333,7 +13389,7 @@ def delete_remote_push_profile():
 
 
 @app.route('/api/stream-urls')
-@login_required
+@admin_api_required
 def get_stream_urls():
     """Get stream URLs for test streams"""
     # Get streaming domain and protocol from MediaMTX config
@@ -13494,7 +13550,7 @@ def find_public_any_block(lines):
 
 
 @app.route('/api/public-access/status')
-@login_required
+@admin_api_required
 def get_public_access_status():
     """Check if PUBLIC access is enabled - reads directly from YAML file"""
     try:
@@ -13558,7 +13614,7 @@ def toggle_public_access():
         return jsonify({'success': False, 'error': str(e)}), 500
 
 @app.route('/api/teststream-viewer/status')
-@login_required
+@admin_api_required
 def get_teststream_viewer_status():
     """Check if teststream viewer is enabled - reads directly from YAML file"""
     try:
@@ -13660,7 +13716,7 @@ def api_hlsviewer_credential():
         return jsonify({'error': 'hlsviewer credential not found'}), 404
 
 @app.route('/api/srt-passphrase/status')
-@login_required
+@admin_api_required
 def get_srt_passphrase_status():
     """Check if SRT passphrase is set - reads directly from YAML file"""
     try:
@@ -13770,7 +13826,7 @@ def toggle_srt_passphrase():
         return jsonify({'success': False, 'error': str(e)}), 500
 
 @app.route('/api/protocols/status')
-@login_required
+@admin_api_required
 def get_protocols_status():
     """Get enable/disable status for all protocols"""
     try:
@@ -14005,7 +14061,7 @@ def _read_recording_settings():
 
 
 @app.route('/api/recordings/settings')
-@login_required
+@admin_api_required
 def get_recording_settings():
     """Get current recording settings from MediaMTX config"""
     try:
@@ -14180,7 +14236,7 @@ def save_recording_settings():
 
 
 @app.route('/api/recordings/disk-usage')
-@login_required
+@admin_api_required
 def get_disk_usage():
     """Get disk usage stats"""
     try:
@@ -14198,7 +14254,7 @@ def get_disk_usage():
         return jsonify({'total': 0, 'used': 0, 'free': 0})
 
 @app.route('/api/recordings/list')
-@login_required
+@admin_api_required
 def list_recordings():
     """List all recorded files with expiration info"""
     try:
@@ -14290,7 +14346,7 @@ def list_recordings():
         return jsonify({'recordings': []})
 
 @app.route('/api/recordings/download/<filename>')
-@login_required
+@admin_api_required
 def download_recording(filename):
     """Download a recording"""
     try:
@@ -14304,10 +14360,25 @@ def download_recording(filename):
     except Exception as e:
         return jsonify({'error': str(e)}), 500
 
+# MP4 conversions that run at one time. Each one is an ffmpeg and a temp file as large as the recording.
+MP4_CONVERT_MAX = 2
+MP4_CONVERT_SLOTS = threading.BoundedSemaphore(MP4_CONVERT_MAX)
+MP4_CONVERT_BUSY_ERROR = 'Two MP4 downloads are being prepared already. Wait for one to finish, then try again.'
+
 @app.route('/api/recordings/convert-mp4/<filename>')
-@login_required
+@admin_api_required
 def convert_mp4(filename):
     """Convert .ts recording to MP4 on-the-fly and serve for download"""
+    if not MP4_CONVERT_SLOTS.acquire(blocking=False):
+        return jsonify({'error': MP4_CONVERT_BUSY_ERROR}), 429
+    try:
+        return convert_mp4_now(filename)
+    finally:
+        # The slot is for the ffmpeg run; the download itself goes on after this.
+        MP4_CONVERT_SLOTS.release()
+
+def convert_mp4_now(filename):
+    """The conversion and the download answer for convert_mp4."""
     temp_mp4 = None
     try:
         # Find the .ts file
@@ -14391,6 +14462,98 @@ def hls_session_file_ok(name):
     stem, ext = os.path.splitext(name)
     return ext in ('.m3u8', '.ts') and 0 < len(stem) <= 64 and HLS_SESSION_STEM_RE.fullmatch(stem) is not None
 
+# Limits on the work the recording player starts. Each Watch makes one playback session: a temp
+# folder, and one ffmpeg that writes the playlist and the segments into it.
+HLS_SESSION_IDLE_SECONDS = 30 * 60   # a session that nothing read for this long is removed
+HLS_SESSION_MAX = 8                  # sessions kept at one time (the one not used for the longest time goes first)
+HLS_CONVERT_MAX = 3                  # playback ffmpeg runs at one time
+HLS_CONVERT_TIMEOUT = 30 * 60        # seconds one playback ffmpeg may run
+HLS_SESSIONS = {}                    # session id -> {'name': name on disk, 'used': clock time, 'busy': ffmpeg runs}
+HLS_SESSIONS_LOCK = threading.Lock()
+HLS_CONVERT_BUSY_ERROR = 'Too many recordings are being prepared for playback. Try again in a minute.'
+
+def hls_session_folder(session_id):
+    """(temp folder, folder of this playback session)."""
+    import tempfile
+    temp_root = os.path.realpath(tempfile.gettempdir())
+    return temp_root, os.path.normpath(os.path.join(temp_root, f"mediamtx_hls_{session_id}"))
+
+def hls_remove_folder(folder):
+    """Remove a playback folder when it is a real folder of this editor (never a link)."""
+    import stat as stat_mod
+    try:
+        folder_stat = os.lstat(folder)
+        if stat_mod.S_ISDIR(folder_stat.st_mode) and folder_stat.st_uid == os.geteuid():
+            shutil.rmtree(folder, ignore_errors=True)
+    except OSError:
+        pass
+
+def hls_session_new(session_id, name_on_disk):
+    """Record a new playback session, and remove the sessions and folders that are not in use."""
+    now = time.time()
+    with HLS_SESSIONS_LOCK:
+        gone = [sid for sid, s in HLS_SESSIONS.items()
+                if not s['busy'] and now - s['used'] > HLS_SESSION_IDLE_SECONDS]
+        for sid in gone:
+            del HLS_SESSIONS[sid]
+        spare = sorted((sid for sid, s in HLS_SESSIONS.items() if not s['busy']),
+                       key=lambda sid: HLS_SESSIONS[sid]['used'])
+        while len(HLS_SESSIONS) >= HLS_SESSION_MAX and spare:
+            sid = spare.pop(0)
+            del HLS_SESSIONS[sid]
+            gone.append(sid)
+        HLS_SESSIONS[session_id] = {'name': name_on_disk, 'used': now, 'busy': False}
+        known = set(HLS_SESSIONS)
+    for sid in gone:
+        hls_remove_folder(hls_session_folder(sid)[1])
+    # Folders an earlier run of the editor left: old, ours, and not a session of this run.
+    temp_root = hls_session_folder(session_id)[0]
+    try:
+        entries = os.listdir(temp_root)
+    except OSError:
+        entries = []
+    for entry in entries:
+        sid = entry[len('mediamtx_hls_'):] if entry.startswith('mediamtx_hls_') else ''
+        if not HLS_SESSION_ID_RE.fullmatch(sid) or sid in known:
+            continue
+        folder = os.path.join(temp_root, entry)
+        try:
+            if now - os.lstat(folder).st_mtime > HLS_SESSION_IDLE_SECONDS:
+                hls_remove_folder(folder)
+        except OSError:
+            pass
+
+def hls_session_use(session_id):
+    """Name of the recording this playback session is for (and mark it as in use), or None."""
+    with HLS_SESSIONS_LOCK:
+        s = HLS_SESSIONS.get(session_id)
+        if s is None:
+            return None
+        s['used'] = time.time()
+        return s['name']
+
+def hls_convert_begin(session_id):
+    """Say if this request may start the ffmpeg of a session: 'start', 'running' (it runs already),
+    'full' (HLS_CONVERT_MAX others run) or 'gone' (the session is not known any more)."""
+    with HLS_SESSIONS_LOCK:
+        s = HLS_SESSIONS.get(session_id)
+        if s is None:
+            return 'gone'
+        if s['busy']:
+            return 'running'
+        if sum(1 for other in HLS_SESSIONS.values() if other['busy']) >= HLS_CONVERT_MAX:
+            return 'full'
+        s['busy'] = True
+        return 'start'
+
+def hls_convert_end(session_id):
+    """The ffmpeg of a session ended."""
+    with HLS_SESSIONS_LOCK:
+        s = HLS_SESSIONS.get(session_id)
+        if s is not None:
+            s['busy'] = False
+            s['used'] = time.time()
+
 def find_recording(filename):
     """Full path of the recording with this exact file name under RECORDINGS_DIR, or None.
 
@@ -14409,7 +14572,7 @@ def js_string(value):
     return json.dumps(str(value)).replace('<', '\\u003c').replace('>', '\\u003e').replace('&', '\\u0026')
 
 @app.route('/api/recordings/play/<filename>')
-@login_required
+@admin_api_required
 def play_recording(filename):
     """Serve HLS.js player with on-the-fly HLS generation"""
     try:
@@ -14424,6 +14587,8 @@ def play_recording(filename):
         import uuid
         from html import escape as html_escape
         session_id = str(uuid.uuid4())
+        # The playback route answers only for a session that is recorded here
+        hls_session_new(session_id, name_on_disk)
 
         # Build HLS stream URL (the name is URL-quoted, then written as a JS string)
         hls_url = f"/api/recordings/hls/{session_id}/{quote(name_on_disk, safe='')}/index.m3u8"
@@ -14492,7 +14657,7 @@ def play_recording(filename):
         return Response("Error loading player. See the editor log.", status=500, mimetype='text/plain')
 
 @app.route('/api/recordings/hls/<session_id>/<filename>/<path:hls_file>')
-@login_required
+@admin_api_required
 def serve_hls_recording(session_id, filename, hls_file):
     """Generate and serve HLS playlist/segments on-the-fly"""
     try:
@@ -14506,16 +14671,22 @@ def serve_hls_recording(session_id, filename, hls_file):
         if not HLS_SESSION_ID_RE.fullmatch(session_id) or not hls_session_file_ok(hls_file):
             return "File not found", 404
         session_id = str(uuid.UUID(session_id))
-        
-        # Find source recording
+
+        # Only a session the player page made gets a folder and an ffmpeg
+        session_name = hls_session_use(session_id)
+        if session_name is None:
+            return "File not found", 404
+
+        # Find source recording (the one this session was made for)
         source_path = find_recording(filename)
-        
+
         if not source_path:
             return "Recording not found", 404
-        
+        if os.path.basename(source_path) != session_name:
+            return "File not found", 404
+
         # Create temp directory for this session (ours only, and a real folder, not a link)
-        temp_root = os.path.realpath(tempfile.gettempdir())
-        temp_dir = os.path.normpath(os.path.join(temp_root, f"mediamtx_hls_{session_id}"))
+        temp_root, temp_dir = hls_session_folder(session_id)
         if not temp_dir.startswith(temp_root + os.sep):
             return "File not found", 404
         os.makedirs(temp_dir, mode=0o700, exist_ok=True)
@@ -14527,21 +14698,36 @@ def serve_hls_recording(session_id, filename, hls_file):
         
         # If playlist doesn't exist, start FFmpeg to generate HLS
         if not os.path.exists(playlist_path):
-            # Start FFmpeg in background to generate HLS
+            # Start FFmpeg in background to generate HLS: one for a session, a few for the editor
             def generate_hls():
-                subprocess.run([
-                    'ffmpeg', '-i', source_path,
-                    '-c', 'copy',
-                    '-f', 'hls',
-                    '-hls_time', '2',
-                    '-hls_list_size', '0',
-                    '-hls_flags', 'independent_segments',
-                    playlist_path
-                ], stderr=subprocess.DEVNULL)
-            
-            thread = threading.Thread(target=generate_hls, daemon=True)
-            thread.start()
-            
+                try:
+                    subprocess.run([
+                        'ffmpeg', '-i', source_path,
+                        '-c', 'copy',
+                        '-f', 'hls',
+                        '-hls_time', '2',
+                        '-hls_list_size', '0',
+                        '-hls_flags', 'independent_segments',
+                        playlist_path
+                    ], stderr=subprocess.DEVNULL, timeout=HLS_CONVERT_TIMEOUT)
+                except subprocess.TimeoutExpired:
+                    print("WARNING: recording playback: ffmpeg was stopped at its time limit", flush=True)
+                finally:
+                    hls_convert_end(session_id)
+
+            may_start = hls_convert_begin(session_id)
+            if may_start == 'gone':
+                return "File not found", 404
+            if may_start == 'full':
+                return HLS_CONVERT_BUSY_ERROR, 503
+            if may_start == 'start':
+                try:
+                    thread = threading.Thread(target=generate_hls, daemon=True)
+                    thread.start()
+                except Exception:
+                    hls_convert_end(session_id)
+                    raise
+
             # Wait for playlist to be created (up to 5 seconds)
             import time
             for _ in range(50):
@@ -16822,7 +17008,7 @@ def rollback_mediamtx():
         return jsonify({'success': False, 'error': str(e)}), 500
 
 @app.route('/api/mediamtx/version/rollback/status')
-@login_required
+@admin_api_required
 def rollback_status():
     """Check if a rollback backup is available"""
     try:
@@ -17044,7 +17230,7 @@ def _pkg_update_available(pkgs, refresh=False):
 
 
 @app.route('/api/deps/status')
-@login_required
+@admin_api_required
 def deps_status():
     """Report ffmpeg + GStreamer install state, version, KLV-readiness and
     whether a package update is available (from the OS package manager)."""
@@ -17261,7 +17447,7 @@ def deps_update():
 # === THEME ENDPOINTS ===
 
 @app.route('/api/theme/settings')
-@login_required
+@admin_api_required
 def get_theme_settings():
     """Get current theme settings"""
     return jsonify(load_theme())
@@ -18034,7 +18220,7 @@ def api_netbird_disconnect():
         return jsonify({'success': False, 'error': 'Netbird did not disconnect: ' + plain_reason(e) + '. Check that Netbird is installed and running, then try again.'}), 500
 
 @app.route('/api/external-sources')
-@login_required
+@admin_api_required
 def api_list_external_sources():
     """List all configured external sources with their connection status"""
     try:
@@ -18854,7 +19040,7 @@ def shared_hls_proxy(token, subpath):
         return str(e)[:200], 502
 
 @app.route('/api/share-mode')
-@login_required
+@admin_api_required
 def api_share_mode_get():
     """Get per-stream share mode (public = static link, private = token link)."""
     if session.get('role') not in ('admin', 'viewer'):
@@ -19245,7 +19431,7 @@ if not LDAP_OVERLAY_ACTIVE:
 # === DASHBOARD ENDPOINTS ===
 
 @app.route('/api/dashboard/metrics')
-@login_required
+@admin_api_required
 def get_dashboard_metrics():
     """Get all dashboard metrics in one call"""
     try:
