@@ -666,9 +666,16 @@ class EditorUpdateTest(unittest.TestCase):
                 {'stale': False, 'checked_at': '', 'notice': ''})
 
     def apply(self, tag='v2.1.22', channel='main', code=GOOD_EDITOR):
+        sidecar = b'x' * 600 + b'ST0601'
+
         def urlopen(req, timeout=None, context=None):
             self.fetched.append(req.full_url)
-            return io.BytesIO(code.encode() if 'mediamtx_config_editor.py' in req.full_url else b'x' * 600 + b'ST0601')
+            if req.full_url.endswith('/editor-checksums.sha256'):
+                # The list a release carries (ops #2845): the main channel checks the download against it
+                import hashlib
+                return io.BytesIO(('%s  mediamtx_config_editor.py\n%s  klv-to-cot.py\n' % (
+                    hashlib.sha256(code.encode()).hexdigest(), hashlib.sha256(sidecar).hexdigest())).encode())
+            return io.BytesIO(code.encode() if 'mediamtx_config_editor.py' in req.full_url else sidecar)
 
         # Pin the running version like check() does, so these tests do not depend on the
         # version line in the file under test (they broke when v2.1.22-dev became v2.1.22).
