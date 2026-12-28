@@ -26,6 +26,7 @@ import socket
 import shutil
 import platform
 from urllib.parse import urlparse, quote
+from html import escape as html_escape
 import psutil  # For system metrics
 
 app = Flask(__name__)
@@ -1257,6 +1258,35 @@ def password_problem(password):
         return 'That password is not allowed. Pick a different one.'
     return None
 
+# Limits for the access request form. The form fields carry the same numbers (maxlength).
+REG_NAME_MAX = 100
+REG_AGENCY_MAX = 100
+REG_EMAIL_MAX = 254
+REG_REASON_MAX = 1000
+
+# The same shape a browser accepts in an email field, and letters from any language.
+_EMAIL_LABEL = r"\w(?:[\w-]{0,61}\w)?"
+_EMAIL_RE = re.compile(r"[\w.!#$%&'*+/=?^`{|}~-]+@" + _EMAIL_LABEL + r"(?:\." + _EMAIL_LABEL + r")*")
+
+def email_problem(email):
+    """Return a message when the text is not an email address, else None."""
+    email = str(email or '')
+    if len(email) > REG_EMAIL_MAX or not _EMAIL_RE.fullmatch(email):
+        return 'Enter a valid email address, like name@agency.gov'
+    return None
+
+def registration_problem(full_name, email, agency, reason):
+    """Return a message when an access request has a field we do not accept, else None."""
+    if email_problem(email):
+        return email_problem(email)
+    if len(full_name) > REG_NAME_MAX:
+        return f'Full name: use {REG_NAME_MAX} characters or fewer'
+    if len(agency) > REG_AGENCY_MAX:
+        return f'Agency: use {REG_AGENCY_MAX} characters or fewer'
+    if len(reason) > REG_REASON_MAX:
+        return f'Reason for access: use {REG_REASON_MAX} characters or fewer'
+    return None
+
 def _write_initial_password_file(entries, heading='first login'):
     """Save the generated passwords (list of (username, password)) for the server admin. 0600, no race.
     Returns True when the file was written."""
@@ -1971,20 +2001,20 @@ REGISTER_TEMPLATE = '''
         <form method="POST" action="/register">
             <div class="form-group">
                 <label>Full Name</label>
-                <input type="text" name="full_name" placeholder="John Smith" value="{{ full_name }}" required>
+                <input type="text" name="full_name" placeholder="John Smith" value="{{ full_name }}" maxlength="100" required>
             </div>
             <div class="form-group">
                 <label>Email</label>
-                <input type="email" id="reg-email" name="email" placeholder="john@agency.gov" value="{{ email }}" required oninput="checkEmailDomain()">
+                <input type="email" id="reg-email" name="email" placeholder="john@agency.gov" value="{{ email }}" maxlength="254" required oninput="checkEmailDomain()">
                 <p style="color: #999; font-size: 12px; margin-top: 5px;">Register with your .gov or .mil email address</p>
             </div>
             <div class="form-group">
                 <label>Agency / Organization</label>
-                <input type="text" name="agency" placeholder="e.g. City of Springfield Fire Dept" value="{{ agency }}" required>
+                <input type="text" name="agency" placeholder="e.g. City of Springfield Fire Dept" value="{{ agency }}" maxlength="100" required>
             </div>
             <div id="reason-group" class="form-group" style="display: none;">
                 <label>Reason for Access <span style="color: #ff9800;">*</span></label>
-                <textarea name="reason" id="reg-reason" placeholder="Please explain why you need access to this system..." style="width: 100%; padding: 12px; border: 2px solid #404040; border-radius: 6px; font-size: 16px; background: #1a1a1a; color: #e5e5e5; min-height: 80px; font-family: inherit; resize: vertical;">{{ reason }}</textarea>
+                <textarea name="reason" id="reg-reason" maxlength="1000" placeholder="Please explain why you need access to this system..." style="width: 100%; padding: 12px; border: 2px solid #404040; border-radius: 6px; font-size: 16px; background: #1a1a1a; color: #e5e5e5; min-height: 80px; font-family: inherit; resize: vertical;">{{ reason }}</textarea>
                 <p style="color: #ff9800; font-size: 12px; margin-top: 5px;">Required for non .gov/.mil email addresses</p>
             </div>
             <div class="form-group">
@@ -5202,16 +5232,16 @@ HTML_TEMPLATE = '''
                                 const watchUrl = window.location.origin + '/watch/' + stream.name;
                                 html += `<div style="background: #383838; border-radius: 8px; padding: 15px; border: 1px solid #4a4a4a;">`;
                                 html += `<div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px;">`;
-                                html += `<strong style="font-size: 16px;">${stream.name}</strong>`;
-                                html += `<span style="color: #4caf50; font-weight: bold;">${stream.readers} viewer${stream.readers !== 1 ? 's' : ''}</span>`;
+                                html += `<strong style="font-size: 16px;">${escapeHtml(stream.name)}</strong>`;
+                                html += `<span style="color: #4caf50; font-weight: bold;">${escapeHtml(stream.readers)} viewer${stream.readers !== 1 ? 's' : ''}</span>`;
                                 html += `</div>`;
                                 if (groupDisplay) {
-                                    html += `<div style="color: #4a9eff; font-size: 13px; margin-bottom: 10px;">${groupDisplay}</div>`;
+                                    html += `<div style="color: #4a9eff; font-size: 13px; margin-bottom: 10px;">${escapeHtml(groupDisplay)}</div>`;
                                 }
                                 html += `<div style="display: flex; gap: 10px; align-items: center; flex-wrap: wrap;">`;
-                                html += `<button class="share-mode-badge" data-stream-name="${escapeHtml(stream.name).replace(/'/g, "\\'")}" data-mode="${shareMode}" style="padding: 4px 10px; font-size: 12px; font-weight: bold; border-radius: 4px; border: none; cursor: pointer; background: ${shareMode === 'public' ? '#16a34a' : '#dc2626'}; color: #fff;" title="Link sharing: ${shareMode === 'public' ? 'Static link' : 'Token link'}. Click to toggle (admin).">${shareMode === 'public' ? 'Public' : 'Private'}</button>`;
-                                html += `<button class="watch-stream-btn" data-url="${stream.hls_url}" data-name="${escapeHtml(stream.name)}" data-stream-name="${stream.name}" style="flex: 1; padding: 12px; font-size: 15px; background: #4CAF50; color: white; border: none; border-radius: 6px; cursor: pointer;">▶️ Watch</button>`;
-                                html += `<button class="share-link-btn" data-stream-name="${escapeHtml(stream.name).replace(/'/g, "\\'")}" data-share-mode="${shareMode}" style="padding: 12px 16px; font-size: 15px; background: #2196F3; color: white; border: none; border-radius: 6px; cursor: pointer; min-width: 100px;">🔗 Share</button>`;
+                                html += `<button class="share-mode-badge" data-stream-name="${escapeHtml(stream.name).replace(/'/g, "\\'")}" data-mode="${escapeHtml(shareMode)}" style="padding: 4px 10px; font-size: 12px; font-weight: bold; border-radius: 4px; border: none; cursor: pointer; background: ${shareMode === 'public' ? '#16a34a' : '#dc2626'}; color: #fff;" title="Link sharing: ${shareMode === 'public' ? 'Static link' : 'Token link'}. Click to toggle (admin).">${shareMode === 'public' ? 'Public' : 'Private'}</button>`;
+                                html += `<button class="watch-stream-btn" data-url="${escapeHtml(stream.hls_url)}" data-name="${escapeHtml(stream.name)}" data-stream-name="${escapeHtml(stream.name)}" style="flex: 1; padding: 12px; font-size: 15px; background: #4CAF50; color: white; border: none; border-radius: 6px; cursor: pointer;">▶️ Watch</button>`;
+                                html += `<button class="share-link-btn" data-stream-name="${escapeHtml(stream.name).replace(/'/g, "\\'")}" data-share-mode="${escapeHtml(shareMode)}" style="padding: 12px 16px; font-size: 15px; background: #2196F3; color: white; border: none; border-radius: 6px; cursor: pointer; min-width: 100px;">🔗 Share</button>`;
                                 html += `</div>`;
                                 html += `</div>`;
                             });
@@ -5232,31 +5262,31 @@ HTML_TEMPLATE = '''
                             html += '<tr style="border-bottom: 1px solid #4a4a4a;">';
                             
                             // Group column
-                            let groupDisplay = stream.publisher_group || '<span style="color: #666;">-</span>';
+                            let groupDisplay = stream.publisher_group ? escapeHtml(stream.publisher_group) : '<span style="color: #666;">-</span>';
                             html += `<td style="padding: 12px;"><span style="color: #4a9eff; font-weight: bold;">${groupDisplay}</span></td>`;
                             
                             // User column
-                            let userDisplay = stream.publisher_username ? `@${stream.publisher_username}` : '<span style="color: #666;">-</span>';
+                            let userDisplay = stream.publisher_username ? `@${escapeHtml(stream.publisher_username)}` : '<span style="color: #666;">-</span>';
                             html += `<td style="padding: 12px;"><span style="color: #999;">${userDisplay}</span></td>`;
                             
                             // Stream name column + share mode badge
-                            html += `<td style="padding: 12px;"><strong>${stream.name}</strong> <button class="share-mode-badge" data-stream-name="${escapeHtml(stream.name).replace(/'/g, "\\'")}" data-mode="${shareMode}" style="margin-left:8px;padding:2px 8px;font-size:11px;font-weight:bold;border-radius:4px;border:none;cursor:pointer;background:${shareMode === 'public' ? '#16a34a' : '#dc2626'};color:#fff;" title="Link sharing: ${shareMode === 'public' ? 'Static link' : 'Token link'}. Click to toggle (admin).">${shareMode === 'public' ? 'Public' : 'Private'}</button></td>`;
+                            html += `<td style="padding: 12px;"><strong>${escapeHtml(stream.name)}</strong> <button class="share-mode-badge" data-stream-name="${escapeHtml(stream.name).replace(/'/g, "\\'")}" data-mode="${escapeHtml(shareMode)}" style="margin-left:8px;padding:2px 8px;font-size:11px;font-weight:bold;border-radius:4px;border:none;cursor:pointer;background:${shareMode === 'public' ? '#16a34a' : '#dc2626'};color:#fff;" title="Link sharing: ${shareMode === 'public' ? 'Static link' : 'Token link'}. Click to toggle (admin).">${shareMode === 'public' ? 'Public' : 'Private'}</button></td>`;
                             
                             // Show viewer count with breakdown
-                            let viewerDisplay = `<strong style="color: #4caf50;">${stream.readers}</strong>`;
+                            let viewerDisplay = `<strong style="color: #4caf50;">${escapeHtml(stream.readers)}</strong>`;
                             if (stream.reader_breakdown && Object.keys(stream.reader_breakdown).length > 0) {
                                 viewerDisplay += `<div style="font-size: 11px; color: #999; margin-top: 4px;">`;
                                 const breakdown = Object.entries(stream.reader_breakdown)
-                                    .map(([type, count]) => `${type}: ${count}`)
+                                    .map(([type, count]) => `${escapeHtml(type)}: ${escapeHtml(count)}`)
                                     .join(' | ');
                                 viewerDisplay += breakdown;
                                 viewerDisplay += `</div>`;
                             }
                             html += `<td style="padding: 12px; text-align: center;">${viewerDisplay}</td>`;
                             html += `<td style="padding: 12px; text-align: center;">`;
-                            html += `<button class="watch-stream-btn" data-url="${stream.hls_url}" data-name="${escapeHtml(stream.name)}" data-stream-name="${stream.name}" style="padding: 8px 16px; font-size: 14px; display: inline-flex; align-items: center; gap: 6px; background: #4CAF50; color: white; border: none; border-radius: 4px; cursor: pointer;">`;
+                            html += `<button class="watch-stream-btn" data-url="${escapeHtml(stream.hls_url)}" data-name="${escapeHtml(stream.name)}" data-stream-name="${escapeHtml(stream.name)}" style="padding: 8px 16px; font-size: 14px; display: inline-flex; align-items: center; gap: 6px; background: #4CAF50; color: white; border: none; border-radius: 4px; cursor: pointer;">`;
                             html += `<span style="font-size: 16px;">▶️</span> Watch</button>`;
-                            html += ` <button class="share-link-btn" data-stream-name="${escapeHtml(stream.name).replace(/'/g, "\\'")}" data-share-mode="${shareMode}" style="padding: 8px 16px; font-size: 14px; background: #2196F3; color: white; border: none; border-radius: 4px; cursor: pointer;">🔗 Share</button>`;
+                            html += ` <button class="share-link-btn" data-stream-name="${escapeHtml(stream.name).replace(/'/g, "\\'")}" data-share-mode="${escapeHtml(shareMode)}" style="padding: 8px 16px; font-size: 14px; background: #2196F3; color: white; border: none; border-radius: 4px; cursor: pointer;">🔗 Share</button>`;
                             html += `</td>`;
                             html += '</tr>';
                         });
@@ -5467,8 +5497,8 @@ HTML_TEMPLATE = '''
                     
                     // Sort users
                     data.users.sort(function(a, b) {
-                        var aVal = (a[userSortField] || '').toLowerCase();
-                        var bVal = (b[userSortField] || '').toLowerCase();
+                        var aVal = String(a[userSortField] || '').toLowerCase();
+                        var bVal = String(b[userSortField] || '').toLowerCase();
                         if (aVal < bVal) return -1 * userSortDir;
                         if (aVal > bVal) return 1 * userSortDir;
                         return 0;
@@ -5483,16 +5513,20 @@ HTML_TEMPLATE = '''
                     html += '<th style="padding:12px;text-align:left">Actions</th>';
                     html += '</tr></thead><tbody>';
                     
+                    const signedInUser = {{ username|tojson }};
                     data.users.forEach(user => {
-                        html += `<tr id="user-row-${user.username}" style="border-bottom: 1px solid #4a4a4a;">`;
-                        html += `<td style="padding: 12px;"><strong>${user.username}</strong></td>`;
-                        html += `<td style="padding: 12px; color: #4a9eff; font-size: 13px;">${user.agency || '<span style="color:#666;">—</span>'}</td>`;
-                        html += `<td style="padding: 12px; color: #999; font-size: 13px;">${user.email || '<span style="color:#666;">—</span>'}</td>`;
-                        html += `<td style="padding: 12px;">${user.role}</td>`;
+                        // Each saved value is shown as text (escapeHtml). The buttons read their
+                        // values from data- attributes, so a name with an apostrophe still works.
+                        const name = escapeHtml(user.username);
+                        html += `<tr id="user-row-${name}" style="border-bottom: 1px solid #4a4a4a;">`;
+                        html += `<td style="padding: 12px;"><strong>${name}</strong></td>`;
+                        html += `<td style="padding: 12px; color: #4a9eff; font-size: 13px;">${user.agency ? escapeHtml(user.agency) : '<span style="color:#666;">—</span>'}</td>`;
+                        html += `<td style="padding: 12px; color: #999; font-size: 13px;">${user.email ? escapeHtml(user.email) : '<span style="color:#666;">—</span>'}</td>`;
+                        html += `<td style="padding: 12px;">${escapeHtml(user.role)}</td>`;
                         html += `<td style="padding: 12px; white-space: nowrap;">`;
-                        html += `<button class="btn" style="padding: 6px 12px; font-size: 13px; background: #2196F3; color: white; border: none; border-radius: 4px; cursor: pointer; margin-right: 6px;" onclick="editUser('${user.username}', '${user.email || ''}', '${user.agency || ''}', '${user.role}')">✏️ Edit</button>`;
-                        if (user.username !== '{{ username }}') {
-                            html += `<button class="btn btn-danger" style="padding: 6px 12px; font-size: 13px;" onclick="deleteUser('${user.username}')">🗑 Delete</button>`;
+                        html += `<button class="btn" style="padding: 6px 12px; font-size: 13px; background: #2196F3; color: white; border: none; border-radius: 4px; cursor: pointer; margin-right: 6px;" data-username="${name}" data-email="${escapeHtml(user.email)}" data-agency="${escapeHtml(user.agency)}" data-role="${escapeHtml(user.role)}" onclick="editUser(this.dataset.username, this.dataset.email, this.dataset.agency, this.dataset.role)">✏️ Edit</button>`;
+                        if (user.username !== signedInUser) {
+                            html += `<button class="btn btn-danger" style="padding: 6px 12px; font-size: 13px;" data-username="${name}" onclick="deleteUser(this.dataset.username)">🗑 Delete</button>`;
                         } else {
                             html += '<span style="color: #999; font-size: 12px;">(you)</span>';
                         }
@@ -5507,16 +5541,17 @@ HTML_TEMPLATE = '''
         function editUser(username, email, agency, role) {
             const row = document.getElementById('user-row-' + username);
             if (!row) return;
+            const name = escapeHtml(username);
             row.innerHTML = `
-                <td style="padding: 12px;"><strong>${username}</strong></td>
-                <td style="padding: 8px;"><input type="text" id="edit-agency-${username}" value="${agency}" style="width: 100%; padding: 8px; background: #1a1a1a; color: #e5e5e5; border: 1px solid #555; border-radius: 4px; font-size: 13px;" placeholder="Agency / Org"></td>
-                <td style="padding: 8px;"><input type="email" id="edit-email-${username}" value="${email}" style="width: 100%; padding: 8px; background: #1a1a1a; color: #e5e5e5; border: 1px solid #555; border-radius: 4px; font-size: 13px;" placeholder="user@email.com"></td>
-                <td style="padding: 8px;"><select id="edit-role-${username}" style="padding: 8px; background: #1a1a1a; color: #e5e5e5; border: 1px solid #555; border-radius: 4px; font-size: 13px;">
+                <td style="padding: 12px;"><strong>${name}</strong></td>
+                <td style="padding: 8px;"><input type="text" id="edit-agency-${name}" value="${escapeHtml(agency)}" style="width: 100%; padding: 8px; background: #1a1a1a; color: #e5e5e5; border: 1px solid #555; border-radius: 4px; font-size: 13px;" placeholder="Agency / Org"></td>
+                <td style="padding: 8px;"><input type="email" id="edit-email-${name}" value="${escapeHtml(email)}" style="width: 100%; padding: 8px; background: #1a1a1a; color: #e5e5e5; border: 1px solid #555; border-radius: 4px; font-size: 13px;" placeholder="user@email.com"></td>
+                <td style="padding: 8px;"><select id="edit-role-${name}" style="padding: 8px; background: #1a1a1a; color: #e5e5e5; border: 1px solid #555; border-radius: 4px; font-size: 13px;">
                     <option value="viewer" ${role === 'viewer' ? 'selected' : ''}>Viewer</option>
                     <option value="admin" ${role === 'admin' ? 'selected' : ''}>Admin</option>
                 </select></td>
                 <td style="padding: 8px; white-space: nowrap;">
-                    <button class="btn" style="padding: 6px 12px; font-size: 13px; background: #4CAF50; color: white; border: none; border-radius: 4px; cursor: pointer; margin-right: 6px;" onclick="saveUserEdit('${username}')">💾 Save</button>
+                    <button class="btn" style="padding: 6px 12px; font-size: 13px; background: #4CAF50; color: white; border: none; border-radius: 4px; cursor: pointer; margin-right: 6px;" data-username="${name}" onclick="saveUserEdit(this.dataset.username)">💾 Save</button>
                     <button class="btn btn-secondary" style="padding: 6px 12px; font-size: 13px;" onclick="loadWebUsers()">Cancel</button>
                 </td>`;
         }
@@ -5591,8 +5626,8 @@ HTML_TEMPLATE = '''
                         html += `<option value="viewer">Viewer</option>`;
                         html += `<option value="admin">Admin</option>`;
                         html += `</select>`;
-                        html += `<button onclick="approveRegistration('${escapeHtml(reg.username)}', ${index})" style="padding: 8px 16px; background: #4CAF50; color: white; border: none; border-radius: 4px; cursor: pointer; font-size: 14px;">✅ Approve</button>`;
-                        html += `<button onclick="denyRegistration('${escapeHtml(reg.username)}')" style="padding: 8px 16px; background: #f44336; color: white; border: none; border-radius: 4px; cursor: pointer; font-size: 14px;">❌ Deny</button>`;
+                        html += `<button data-username="${escapeHtml(reg.username)}" onclick="approveRegistration(this.dataset.username, ${index})" style="padding: 8px 16px; background: #4CAF50; color: white; border: none; border-radius: 4px; cursor: pointer; font-size: 14px;">✅ Approve</button>`;
+                        html += `<button data-username="${escapeHtml(reg.username)}" onclick="denyRegistration(this.dataset.username)" style="padding: 8px 16px; background: #f44336; color: white; border: none; border-radius: 4px; cursor: pointer; font-size: 14px;">❌ Deny</button>`;
                         html += `</div></div></div>`;
                     });
                     container.innerHTML = html;
@@ -7641,7 +7676,9 @@ HTML_TEMPLATE = '''
                 '"': '&quot;',
                 "'": '&#039;'
             };
-            return text.replace(/[&<>"']/g, function(m) { return map[m]; });
+            // A missing value shows as nothing; a number shows as its digits.
+            var value = (text === null || text === undefined) ? '' : String(text);
+            return value.replace(/[&<>"']/g, function(m) { return map[m]; });
         }
         
         function copyToClipboard(text) {
@@ -10184,10 +10221,12 @@ def register():
         return redirect(url_for('login'))
     
     if request.method == 'POST':
-        full_name = request.form.get('full_name', '').strip()
+        # A name and an agency are one line: a line break or a tab becomes one space.
+        full_name = ' '.join(request.form.get('full_name', '').split())
         email = request.form.get('email', '').strip()
-        agency = request.form.get('agency', '').strip()
-        reason = request.form.get('reason', '').strip()
+        agency = ' '.join(request.form.get('agency', '').split())
+        # A browser sends each line break in the reason as two characters; count it as one.
+        reason = request.form.get('reason', '').replace('\r\n', '\n').strip()
         username = request.form.get('username', '').strip().lower()
         password = request.form.get('password', '').strip()
         confirm = request.form.get('confirm_password', '').strip()
@@ -10199,6 +10238,8 @@ def register():
         error = None
         if not all([full_name, email, agency, username, password]):
             error = 'All fields are required'
+        elif registration_problem(full_name, email, agency, reason):
+            error = registration_problem(full_name, email, agency, reason)
         elif not is_gov_email and not reason:
             error = 'Please provide a reason for access when using a non-government email'
         elif len(username) < 3:
@@ -10245,16 +10286,17 @@ def register():
         try:
             theme = load_theme()
             login_url = console_url('login')
-            reason_html = f'<tr><td style="padding: 8px; color: #666;">Reason</td><td style="padding: 8px; color: #ff9800;">{reason}</td></tr>' if reason else ''
+            # The mail is HTML: each typed value goes in as text.
+            reason_html = f'<tr><td style="padding: 8px; color: #666;">Reason</td><td style="padding: 8px; color: #ff9800;">{html_escape(reason)}</td></tr>' if reason else ''
             subject = f"[{theme['headerTitle']}] New Access Request: {full_name}"
             body = f"""
             <div style="font-family: Arial, sans-serif; max-width: 500px; margin: 0 auto; padding: 20px;">
                 <h2 style="color: #ff9800;">📋 New Access Request</h2>
                 <table style="width: 100%; border-collapse: collapse;">
-                    <tr><td style="padding: 8px; color: #666;">Name</td><td style="padding: 8px;"><strong>{full_name}</strong></td></tr>
-                    <tr><td style="padding: 8px; color: #666;">Agency</td><td style="padding: 8px;"><strong>{agency}</strong></td></tr>
-                    <tr><td style="padding: 8px; color: #666;">Email</td><td style="padding: 8px;">{email}</td></tr>
-                    <tr><td style="padding: 8px; color: #666;">Username</td><td style="padding: 8px;">{username}</td></tr>
+                    <tr><td style="padding: 8px; color: #666;">Name</td><td style="padding: 8px;"><strong>{html_escape(full_name)}</strong></td></tr>
+                    <tr><td style="padding: 8px; color: #666;">Agency</td><td style="padding: 8px;"><strong>{html_escape(agency)}</strong></td></tr>
+                    <tr><td style="padding: 8px; color: #666;">Email</td><td style="padding: 8px;">{html_escape(email)}</td></tr>
+                    <tr><td style="padding: 8px; color: #666;">Username</td><td style="padding: 8px;">{html_escape(username)}</td></tr>
                     {reason_html}
                 </table>
                 <p style="margin-top: 15px;"><a href="{login_url}" style="display: inline-block; padding: 12px 24px; background: #ff9800; color: white; text-decoration: none; border-radius: 6px; font-weight: bold;">Review in Web Editor</a></p>
@@ -10958,7 +11000,7 @@ def api_approve_registration():
         body = f"""
         <div style="font-family: Arial, sans-serif; max-width: 500px; margin: 0 auto; padding: 20px;">
             <h2 style="color: #4CAF50;">✅ Access Approved</h2>
-            <p>Hi <strong>{reg.get('full_name', username)}</strong>,</p>
+            <p>Hi <strong>{html_escape(str(reg.get('full_name', username)))}</strong>,</p>
             <p>Your access request to <strong>{theme['headerTitle']}</strong> has been approved. You can now log in with your username and password.</p>
             <p style="margin-top: 15px;"><a href="{login_url}" style="display: inline-block; padding: 12px 24px; background: #4CAF50; color: white; text-decoration: none; border-radius: 6px; font-weight: bold;">Log In Now</a></p>
             <hr style="border: 1px solid #ddd; margin-top: 20px;">
@@ -10993,7 +11035,7 @@ def api_deny_registration():
             body = f"""
             <div style="font-family: Arial, sans-serif; max-width: 500px; margin: 0 auto; padding: 20px;">
                 <h2 style="color: #f44336;">Access Request Denied</h2>
-                <p>Hi <strong>{reg.get('full_name', username)}</strong>,</p>
+                <p>Hi <strong>{html_escape(str(reg.get('full_name', username)))}</strong>,</p>
                 <p>Your access request to <strong>{theme['headerTitle']}</strong> has been denied. Please contact the administrator for more information.</p>
                 <hr style="border: 1px solid #ddd; margin-top: 20px;">
                 <p style="color: #999; font-size: 12px;">{theme['headerTitle']} · MediaMTX Config Editor {CURRENT_VERSION}</p>
