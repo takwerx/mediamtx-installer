@@ -12,6 +12,9 @@ Fails when:
      it fails, because dev-channel boxes would mistake it for a release.
   2. The newest tag has no published GitHub release, or the release is empty. The GitHub release
      is where this repo's release notes live, and main-channel boxes only see releases.
+     A tag younger than NEW_TAG_GRACE_SECONDS (15 minutes) with no release yet is NOT a problem
+     (ops #2221): the release skill pushes the tag, then asks before it creates the release, and the
+     push to main has already started this check. A tag with no known creation time still fails.
   3. The GitHub "latest" release is not the newest tag (a tag was pushed without its release,
      or an older release was marked latest).
   4. The newest release notes read like developer notes: private repo names, local paths, test box
@@ -27,10 +30,14 @@ import subprocess
 import sys
 import urllib.error
 import urllib.request
+from datetime import datetime, timezone
 
 VERSION_FILE = "config-editor/mediamtx_config_editor.py"
 VERSION_RE = re.compile(r'^CURRENT_VERSION\s*=\s*"v(\d+)\.(\d+)\.(\d+)(-dev)?"\s*$', re.M)
 TAG_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
+
+# A tag this young may still be waiting for its GitHub release (ops #2221). Release skill: tag, then OK, then release.
+NEW_TAG_GRACE_SECONDS = 15 * 60
 
 # Things a user-facing note must not contain. Kept narrow on purpose: product names such as
 # infra-TAK and port numbers are fine; private repos, local paths and test boxes are not.
@@ -72,11 +79,20 @@ def check_version(version, is_dev, tag, base_branch):
     return []
 
 
-def check_notes(tag, release, latest_tag):
-    """Rules 2 to 4. release is the GitHub release dict for the newest tag, or None."""
+def release_pending(release, tag_age):
+    """True when the newest tag has no release yet but is young enough that one is expected (ops #2221).
+    tag_age is the tag's age in seconds, or None when the tag's creation time is unknown (then never pending)."""
+    return release is None and tag_age is not None and tag_age < NEW_TAG_GRACE_SECONDS
+
+
+def check_notes(tag, release, latest_tag, tag_age=None):
+    """Rules 2 to 4. release is the GitHub release dict for the newest tag, or None.
+    tag_age: seconds since the tag was created, or None if unknown."""
     if tag is None:
         return []
     problems = []
+    if release_pending(release, tag_age):
+        return []
     if release is None:
         return ["The newest tag %s has no GitHub release. Release notes live on the release, and "
                 "main-channel boxes only see releases." % fmt(tag)]
@@ -93,13 +109,13 @@ def check_notes(tag, release, latest_tag):
     return problems
 
 
-def run_checks(version_text, tag_names, release, latest_tag, base_branch):
+def run_checks(version_text, tag_names, release, latest_tag, base_branch, tag_age=None):
     parsed = parse_version(version_text)
     if parsed is None:
         raise ValueError('no line like CURRENT_VERSION = "vX.Y.Z" or "vX.Y.Z-dev" in %s' % VERSION_FILE)
     version, is_dev = parsed
     tag = newest_tag(tag_names)
-    return check_version(version, is_dev, tag, base_branch) + check_notes(tag, release, latest_tag)
+    return check_version(version, is_dev, tag, base_branch) + check_notes(tag, release, latest_tag, tag_age)
 
 
 # --- network and git -----------------------------------------------------------------------------
@@ -147,6 +163,39 @@ def api_get(repo, path):
     return None
 
 
+def parse_api_time(text):
+    """Seconds since the epoch for a GitHub API time such as 2026-12-14T06:38:28-08:00 or ...Z, or None."""
+    try:
+        when = datetime.fromisoformat(str(text).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    return when.timestamp()
+
+
+def tag_created_at(ref, tag_object):
+    """When a tag was created, in epoch seconds, from the API's ref and tag-object answers. Only an annotated
+    tag has a creation time (its tagger date). A lightweight tag only has its commit's date, which can be days
+    old, so it counts as unknown (None) and the strict rule applies."""
+    if not ref or (ref.get("object") or {}).get("type") != "tag" or not tag_object:
+        return None
+    return parse_api_time(((tag_object.get("tagger") or {}).get("date")))
+
+
+def tag_age_seconds(repo, tag, now=None):
+    """Age of the tag in seconds, or None when it cannot be told (lightweight tag, API trouble)."""
+    try:
+        ref = api_get(repo, "git/ref/tags/" + fmt(tag))
+        tag_object = api_get(repo, "git/tags/" + ref["object"]["sha"]) if ref and ref.get("object", {}).get("type") == "tag" else None
+    except Exception:  # unknown age keeps the strict rule: a failed lookup must never make the check lenient
+        return None
+    created = tag_created_at(ref, tag_object)
+    if created is None:
+        return None
+    return (now if now is not None else datetime.now(timezone.utc).timestamp()) - created
+
+
 def branch_for_rules(env):
     """The branch rule 1 judges against: the PR's base branch, or, on a push to dev or main (ops #1160),
     the branch that was pushed. GITHUB_BASE_REF is empty on a push, and an empty base made rule 1 treat a
@@ -170,13 +219,18 @@ def main():
         release = api_get(repo, "releases/tags/" + fmt(tag)) if tag else None
         latest = api_get(repo, "releases/latest")
         latest_tag = (latest or {}).get("tag_name")
-        problems = run_checks(version_text, tags, release, latest_tag, base_branch)
+        tag_age = tag_age_seconds(repo, tag) if tag and release is None else None
+        problems = run_checks(version_text, tags, release, latest_tag, base_branch, tag_age)
     except Exception as e:  # the check itself could not run
         print("release hygiene could not run: %s: %s" % (type(e).__name__, e), file=sys.stderr)
         return 2
     shown, shown_dev = parse_version(version_text)
     print("version file: %s%s, newest tag: %s, base: %s" % (
         fmt(shown), "-dev" if shown_dev else "", fmt(tag) if tag else "none", base_branch or "n/a"))
+    if tag and release_pending(release, tag_age):
+        print("::notice file=%s::%s is %d minute(s) old and has no GitHub release yet. That is normal right after "
+              "a tag; the check passes for %d minutes. Create the release before then." % (
+                  VERSION_FILE, fmt(tag), max(0, int(tag_age // 60)), NEW_TAG_GRACE_SECONDS // 60))
     for p in problems:
         print("::error file=%s::%s" % (VERSION_FILE, p))
     if problems:
@@ -194,7 +248,7 @@ def self_test():
     good = {"draft": False, "body": "A fix for streams that did not restart.\n\nWeb Editor -> Versions -> Update."}
     tags = ["v2.1.12", "v2.1.13", "v2.0.9", "not-a-tag", "v2.1.13-rc1"]
     cases = [
-        # (name, version file, release, latest, base, expected number of problems)
+        # (name, version file, release, latest, base, expected number of problems[, tag age in seconds])
         ("dev ahead of tag", vf("v2.1.14-dev"), good, "v2.1.13", "dev", 0),
         ("dev at the tag (stripped suffix matches)", vf("v2.1.13-dev"), good, "v2.1.13", "dev", 0),
         ("released, matches tag", vf("v2.1.13"), good, "v2.1.13", "main", 0),
@@ -206,13 +260,22 @@ def self_test():
         ("draft release", vf("v2.1.14-dev"), dict(good, draft=True), "v2.1.13", "dev", 1),
         ("empty notes", vf("v2.1.14-dev"), {"draft": False, "body": "  \n"}, "v2.1.13", "dev", 1),
         ("latest release is an older tag", vf("v2.1.14-dev"), good, "v2.1.12", "dev", 1),
+        ("new tag, no release yet (ops #2221)", vf("v2.1.14-dev"), None, "v2.1.12", "dev", 0, 60),
+        ("tag 14 minutes old, no release", vf("v2.1.14-dev"), None, "v2.1.12", "dev", 0, 14 * 60),
+        ("old tag, no release", vf("v2.1.14-dev"), None, "v2.1.12", "dev", 1, 16 * 60),
+        ("tag age unknown (lightweight tag), no release", vf("v2.1.14-dev"), None, "v2.1.12", "dev", 1, None),
+        ("new tag, release exists but notes empty", vf("v2.1.14-dev"), {"draft": False, "body": ""}, "v2.1.13", "dev", 1, 60),
+        ("new tag, release is a draft", vf("v2.1.14-dev"), dict(good, draft=True), "v2.1.13", "dev", 1, 60),
+        ("new tag, release exists but latest is older", vf("v2.1.14-dev"), good, "v2.1.12", "dev", 1, 60),
         ("developer notes: private repo", vf("v2.1.14-dev"), {"draft": False, "body": "See mediamtx-installer-notes for the root cause."}, "v2.1.13", "dev", 1),
         ("developer notes: test box and path", vf("v2.1.14-dev"), {"draft": False, "body": "Checked on test6 in /Users/aj/x"}, "v2.1.13", "dev", 2),
         ("user notes may name infra-TAK and ports", vf("v2.1.14-dev"), {"draft": False, "body": "On infra-TAK installs the API is on 127.0.0.1:9997."}, "v2.1.13", "dev", 0),
     ]
     bad = 0
-    for name, text, release, latest, base, want in cases:
-        got = run_checks(text, tags, release, latest, base)
+    for case in cases:
+        name, text, release, latest, base, want = case[:6]
+        tag_age = case[6] if len(case) > 6 else None  # seconds since the tag; None = unknown
+        got = run_checks(text, tags, release, latest, base, tag_age)
         ok = len(got) == want
         bad += not ok
         print("%s  %s%s" % ("ok  " if ok else "FAIL", name, "" if ok else "  (wanted %d problem(s), got %s)" % (want, got)))
@@ -226,6 +289,21 @@ def self_test():
         ok = got == want
         bad += not ok
         print("%s  base branch: %s%s" % ("ok  " if ok else "FAIL", name, "" if ok else "  (wanted %r, got %r)" % (want, got)))
+    annotated = {"object": {"type": "tag", "sha": "abc"}}
+    lightweight = {"object": {"type": "commit", "sha": "abc"}}
+    when = {"tagger": {"date": "2026-12-14T06:38:28-08:00"}}
+    base_time = parse_api_time("2026-12-14T14:38:28Z")
+    for name, got, want in (
+        ("tag time: -08:00 and Z forms agree", parse_api_time("2026-12-14T06:38:28-08:00"), base_time),
+        ("tag time: annotated tag uses the tagger date", tag_created_at(annotated, when), base_time),
+        ("tag time: lightweight tag is unknown", tag_created_at(lightweight, when), None),
+        ("tag time: missing ref is unknown", tag_created_at(None, None), None),
+        ("tag time: annotated tag without a tagger date is unknown", tag_created_at(annotated, {}), None),
+        ("tag time: garbage date is unknown", parse_api_time("yesterday"), None),
+    ):
+        ok = got == want
+        bad += not ok
+        print("%s  %s%s" % ("ok  " if ok else "FAIL", name, "" if ok else "  (wanted %r, got %r)" % (want, got)))
     try:
         run_checks("no version here\n", tags, good, "v2.1.13", "dev")
         print("FAIL  missing version line should raise")
