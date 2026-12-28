@@ -13197,11 +13197,13 @@ def start_remote_push():
         # gst_env() puts our editor-owned plugin dir on GST_PLUGIN_PATH so a
         # locally-installed rtspclientsink is found. Harmless for the FFmpeg
         # branch, which ignores the variable.
+        # rfc3640_audio: the AAC goes out as MPEG4-GENERIC, not LATM, so a far MediaMTX
+        # can make HLS and a recording from it (ops #2833). Ignored by the FFmpeg branch.
         remote_push_process = subprocess.Popen(
             cmd,
             stdout=remote_push_log_handle,
             stderr=remote_push_log_handle,
-            env=gst_env()
+            env=gst_env(rfc3640_audio=True)
         )
         remote_push_target = {
             'filename': filename,
@@ -17079,16 +17081,33 @@ GST_RTSPSINK_SO_SHA256 = {
 GST_LOCAL_PLUGIN_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'gst-plugins')
 
 
-def gst_env(base=None):
+# rtspclientsink picks the RTP payloader for AAC by rank, and GStreamer ranks the two
+# MPEG-4 audio payloaders the same (secondary), so the LATM one (rtpmp4apay) wins by name.
+# Its StreamMuxConfig is one MediaMTX 1.22/1.23 cannot read ("unsupported frameLengthType 2"):
+# the far server shows the stream live, but its HLS muxer and recorder crash every 2 seconds
+# (ops #2833). Turning rtpmp4apay off leaves rtpmp4gpay (RFC 3640, MPEG4-GENERIC), the
+# format ffmpeg sends and MediaMTX reads. rtspclientsink 1.20 does not link to a payloader
+# we add ourselves (its pad refuses application/x-rtp), so the rank is the way.
+GST_PUSH_RANK_OVERRIDE = 'rtpmp4apay:NONE'
+
+
+def gst_env(base=None, rfc3640_audio=False):
     """Environment for GStreamer subprocesses, with our plugin dir on the path.
 
     Prepends GST_LOCAL_PLUGIN_DIR to any existing GST_PLUGIN_PATH so a
     system-installed plugin still wins if one is present.
+
+    rfc3640_audio=True (the RTSP remote push only) also turns off the LATM
+    AAC payloader, see GST_PUSH_RANK_OVERRIDE. It is added after any rank list
+    the operator already set, so it applies, and theirs stay.
     """
     env = dict(base or os.environ)
     if os.path.isdir(GST_LOCAL_PLUGIN_DIR):
         existing = env.get('GST_PLUGIN_PATH', '')
         env['GST_PLUGIN_PATH'] = (GST_LOCAL_PLUGIN_DIR + os.pathsep + existing) if existing else GST_LOCAL_PLUGIN_DIR
+    if rfc3640_audio:
+        ranks = env.get('GST_PLUGIN_FEATURE_RANK', '')
+        env['GST_PLUGIN_FEATURE_RANK'] = (ranks + ',' + GST_PUSH_RANK_OVERRIDE) if ranks else GST_PUSH_RANK_OVERRIDE
     return env
 
 DEPS_PACKAGES = {
