@@ -6,6 +6,7 @@ https://github.com/takwerx/mediamtx-installer
 """
 
 from flask import Flask, render_template_string, request, jsonify, redirect, url_for, session, send_file, Response
+from flask.sessions import SecureCookieSessionInterface
 from werkzeug.utils import secure_filename
 from functools import wraps
 from werkzeug.security import generate_password_hash, check_password_hash
@@ -17,6 +18,7 @@ import subprocess
 import time
 from datetime import datetime, timedelta
 import secrets
+import hashlib
 import hmac
 import threading
 import ipaddress
@@ -24,6 +26,7 @@ import json
 import re
 import socket
 import shutil
+import tempfile
 import platform
 from urllib.parse import urlparse, quote
 from html import escape as html_escape
@@ -31,6 +34,11 @@ import psutil  # For system metrics
 
 app = Flask(__name__)
 app.secret_key = secrets.token_hex(32)  # Generate secure secret key
+# Sign-in cookie (ops #2845): scripts on the page cannot read it (HttpOnly), and the browser does not send it
+# with a request that another website starts (SameSite=Lax; the link in the reset-password email still works).
+# "Secure" is set per request in _ConsoleSessionInterface below, not here.
+app.config['SESSION_COOKIE_HTTPONLY'] = True
+app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
 # Show which box this is in the console header (suggested by Mark) so multi-box users can tell instances apart.
 # Standalone: the OS hostname (the admin sets it). infra-TAK: the OS hostname is just the VM name, so use the
 # name the browser asked for -- Caddy passes Host through, so that is stream.<fqdn>.
@@ -63,6 +71,93 @@ def add_no_cache_headers(response):
         response.headers['Pragma'] = 'no-cache'
         response.headers['Expires'] = '0'
     return response
+
+def _peer_is_loopback():
+    """True when the request came from this box (the reverse proxy on the same box, e.g. Caddy)."""
+    try:
+        return ipaddress.ip_address(str(request.remote_addr or '')).is_loopback
+    except ValueError:
+        return False
+
+def _request_is_https():
+    """True when the browser used HTTPS: the console itself, or the proxy on this box says so. A header
+    from any other address is not believed, so a plain-HTTP box never gets a cookie it cannot send back."""
+    if request.is_secure:
+        return True
+    if _peer_is_loopback():
+        proto = request.headers.get('X-Forwarded-Proto', '').split(',')[-1].strip().lower()
+        return proto == 'https'
+    return False
+
+class _ConsoleSessionInterface(SecureCookieSessionInterface):
+    """Mark the sign-in cookie Secure when the page came over HTTPS (ops #2845). The console also runs on
+    plain HTTP by address (no proxy); a Secure cookie there would never come back and nobody could sign in."""
+    def get_cookie_secure(self, app):
+        return _request_is_https()
+
+app.session_interface = _ConsoleSessionInterface()
+
+# A request that changes something must come from the console's own pages (ops #2845). The browser says where
+# a request came from in Sec-Fetch-Site and Origin (and Referer on old browsers). Scripts and tools that send
+# none of these (curl, infra-TAK on this box) are not browsers and are let through.
+_ALLOWED_ORIGINS_FILE = '/opt/mediamtx-webeditor/allowed_origins'
+_CROSS_SITE_MESSAGE = ('This request came from another website, so the console refused it and changed nothing. '
+                       'Reload the page and try again.')
+
+def _split_host_port(netloc, scheme):
+    """Lower-case host and port of a "host[:port]" text. The scheme gives the port when none is written."""
+    netloc = (netloc or '').strip().lower().rsplit('@', 1)[-1]
+    default = '443' if scheme == 'https' else '80'
+    if netloc.startswith('['):
+        host, _, rest = netloc.partition(']')
+        host += ']'
+        port = rest[1:] if rest.startswith(':') else ''
+    else:
+        host, _, port = netloc.partition(':')
+    return host, (port or default)
+
+def _extra_allowed_origins():
+    """Hosts the admin lists (one per line) for a proxy that is not on this box and rewrites the Host header."""
+    try:
+        with open(_ALLOWED_ORIGINS_FILE, 'r') as f:
+            return [ln.strip().lower() for ln in f if ln.strip() and not ln.lstrip().startswith('#')]
+    except OSError:
+        return []
+
+def _origin_is_own(origin_url):
+    """True when a browser's Origin or Referer URL points at the host the browser used to reach the console."""
+    parsed = urlparse(origin_url)
+    if parsed.scheme not in ('http', 'https') or not parsed.netloc:
+        return False
+    theirs = _split_host_port(parsed.netloc, parsed.scheme)
+    ours = [request.host]
+    if _peer_is_loopback():
+        ours += [h.strip() for h in request.headers.get('X-Forwarded-Host', '').split(',')[-1:] if h.strip()]
+    for host in ours:
+        if _split_host_port(host, parsed.scheme) == theirs:
+            return True
+    for host in _extra_allowed_origins():
+        if _split_host_port(host, parsed.scheme) == theirs:
+            return True
+    return False
+
+@app.before_request
+def _refuse_cross_site_requests():
+    if request.method in ('GET', 'HEAD', 'OPTIONS'):
+        return None
+    refuse = request.headers.get('Sec-Fetch-Site', '').lower() == 'cross-site'
+    if not refuse:
+        origin = request.headers.get('Origin')
+        referer = request.headers.get('Referer')
+        if origin is not None:
+            refuse = not _origin_is_own(origin)
+        elif referer:
+            refuse = not _origin_is_own(referer)
+    if not refuse:
+        return None
+    if request.path.startswith('/api/') and not _wants_a_page():
+        return jsonify({'success': False, 'ok': False, 'error': _CROSS_SITE_MESSAGE}), 403
+    return Response(_CROSS_SITE_MESSAGE, status=403, mimetype='text/plain')
 
 # Version - used by auto-update checker
 CURRENT_VERSION = "v2.1.29-dev"
@@ -1645,9 +1740,16 @@ def authenticate_user(username, password):
             return user['role']
     return None
 
-# Login throttle: too many failures from one address, or against one username, lock
-# that address / username out for a while. Kept in memory (a restart clears it).
+# Login throttle (ops #2845). Failures are counted three ways, each over LOGIN_WINDOW_SECONDS:
+#   - per address: LOGIN_MAX_FAILURES failures from one address lock that address.
+#   - per name and address: the same name from the same address. A person who types the wrong
+#     password for their own name is stopped here, and nobody else is touched.
+#   - per name, all addresses: a high ceiling (LOGIN_NAME_CEILING), so guesses spread over many
+#     addresses are still slowed. It used to be LOGIN_MAX_FAILURES, so five bad tries from anywhere locked a
+#     name out for its real owner. Now it takes many addresses to do that.
+# Kept in memory (a restart clears it).
 LOGIN_MAX_FAILURES = 5
+LOGIN_NAME_CEILING = 50
 LOGIN_WINDOW_SECONDS = 300
 _login_failures = {}
 _login_failures_lock = threading.Lock()
@@ -1674,32 +1776,116 @@ def _client_address():
         return peer
 
 def _login_keys(username):
-    return ('ip:' + _client_address(), 'user:' + str(username or '').strip().lower()[:64])
+    """(key, most failures allowed) pairs for this request."""
+    address = _client_address()
+    name = str(username or '').strip().lower()[:64]
+    return [('ip:' + address, LOGIN_MAX_FAILURES),
+            ('userip:' + name + '|' + address, LOGIN_MAX_FAILURES),
+            ('user:' + name, LOGIN_NAME_CEILING)]
 
 def login_wait_seconds(username, now=None):
     """Seconds this login must wait, or 0 if it may try."""
     now = time.time() if now is None else now
     wait = 0
     with _login_failures_lock:
-        for key in _login_keys(username):
+        for key, most in _login_keys(username):
             recent = [t for t in _login_failures.get(key, []) if now - t < LOGIN_WINDOW_SECONDS]
             if recent:
                 _login_failures[key] = recent
             else:
                 _login_failures.pop(key, None)
-            if len(recent) >= LOGIN_MAX_FAILURES:
+            if len(recent) >= most:
                 wait = max(wait, int(LOGIN_WINDOW_SECONDS - (now - recent[0])) + 1)
     return wait
 
 def record_login_failure(username, now=None):
     now = time.time() if now is None else now
     with _login_failures_lock:
-        for key in _login_keys(username):
+        for key, _most in _login_keys(username):
             _login_failures.setdefault(key, []).append(now)
 
 def clear_login_failures(username):
+    """A good sign-in clears this name's count from this address. The address count stays, so one address
+    cannot guess other names and reset its count by signing in to its own account."""
     with _login_failures_lock:
-        _login_failures.pop(_login_keys(username)[1], None)
+        _login_failures.pop(_login_keys(username)[1][0], None)
+
+# Sign-in sessions follow the account (ops #2845). The cookie holds the name, the role and a stamp made from the
+# stored password. On every request the console reads the account again: if the account is gone, or the password
+# changed, the sign-in ends. A changed role takes effect at once. Sessions of infra-TAK users (LDAP) carry no
+# stamp and are not in users.json; they are left alone.
+_users_cache = {'key': None, 'users': None}
+_users_cache_lock = threading.Lock()
+
+def _read_users_quietly():
+    """The accounts in users.json, or None when the file cannot be read. It only reads: unlike load_users() it
+    never creates or rotates an account. The result is kept until the file changes."""
+    try:
+        st = os.stat(USERS_FILE)
+        key = (st.st_mtime_ns, st.st_size, st.st_ino)
+        with _users_cache_lock:
+            if _users_cache['key'] == key:
+                return _users_cache['users']
+        with open(USERS_FILE, 'r') as f:
+            users = json.load(f)
+        if not isinstance(users, list) or not all(isinstance(u, dict) for u in users):
+            return None
+        with _users_cache_lock:
+            _users_cache['key'], _users_cache['users'] = key, users
+        return users
+    except (OSError, ValueError):
+        return None
+
+_stamp_cache = {}
+_STAMP_ROUNDS = 100000
+
+def _password_stamp(stored_password):
+    """Short tag of the stored password. It changes when the password changes. It reveals nothing
+    useful: it is a slow keyed hash (PBKDF2) and the key stays in this process. The slow hash runs once for
+    each stored value: the result is kept in memory, so a request costs a dictionary lookup."""
+    key = app.secret_key.encode() if isinstance(app.secret_key, str) else app.secret_key
+    stored = str(stored_password or '')
+    cache_key = (key, stored)
+    stamp = _stamp_cache.get(cache_key)
+    if stamp is None:
+        stamp = hashlib.pbkdf2_hmac('sha256', stored.encode('utf-8'), key, _STAMP_ROUNDS).hex()[:24]
+        if len(_stamp_cache) >= 256:
+            _stamp_cache.clear()
+        _stamp_cache[cache_key] = stamp
+    return stamp
+
+def start_local_session(username, role):
+    """Record a console sign-in. Call it after authenticate_user() so a legacy plain-text password has been
+    converted already and the stamp is of the stored value."""
+    session['logged_in'] = True
+    session['username'] = username
+    session['role'] = role
+    session['local_auth'] = True
+    stored = next((u.get('password') for u in (_read_users_quietly() or []) if u.get('username') == username), None)
+    session['pw_stamp'] = _password_stamp(stored)
+
+def refresh_session_stamp(username, stored_password):
+    """After the signed-in user changes their own password: keep this session, end the others."""
+    if session.get('local_auth') and session.get('username') == username:
+        session['pw_stamp'] = _password_stamp(stored_password)
+
+@app.before_request
+def _end_session_of_changed_account():
+    if not (session.get('logged_in') and session.get('local_auth')) or session.get('ldap_mode'):
+        return None
+    users = _read_users_quietly()
+    if users is None:
+        return None  # file unreadable for now: do not sign everybody out because of a read error
+    name = session.get('username')
+    account = next((u for u in users if u.get('username') == name), None)
+    if account is None or not hmac.compare_digest(str(session.get('pw_stamp', '')),
+                                                  _password_stamp(account.get('password'))):
+        session.clear()
+        return None
+    role = account.get('role')
+    if role != session.get('role'):
+        session['role'] = role
+    return None
 
 # Login Page Template
 LOGIN_TEMPLATE = '''
@@ -10193,9 +10379,7 @@ def login():
         
         if role:
             clear_login_failures(username)
-            session['logged_in'] = True
-            session['username'] = username
-            session['role'] = role
+            start_local_session(username, role)
             return redirect(url_for('index'))
         else:
             record_login_failure(username)
@@ -10562,6 +10746,7 @@ def change_password():
     # Update password
     current_user['password'] = hash_password(new_password)
     save_users(users)
+    refresh_session_stamp(username, current_user['password'])  # this session stays; any other session ends
     if username == 'admin':
         clear_initial_password_file()
     
@@ -14968,6 +15153,42 @@ def resync_ldap_overlay(overlay_file='/opt/mediamtx-webeditor/mediamtx_ldap_over
     return True, f'{picked}; replaced installed overlay from {_stamp(have_mtime)}'
 
 
+# The main channel installs a release only when its files match the SHA-256 list the release carries
+# (ops #2845). The list is a release asset, written by .github/workflows/release-checksums.yml from the files at
+# the release tag. So a changed copy on the download server, or a file that is not the one the release was cut
+# from, is refused. The dev channel follows a branch tip and has no list: it is not checked.
+EDITOR_CHECKSUMS_ASSET = 'editor-checksums.sha256'
+EDITOR_SIDECAR_NAME = 'klv-to-cot.py'
+EDITOR_FILE_NAME = 'mediamtx_config_editor.py'
+
+def editor_checksums_url(tag):
+    return f'https://github.com/{GITHUB_REPO}/releases/download/{quote(tag, safe="")}/{EDITOR_CHECKSUMS_ASSET}'
+
+def fetch_editor_checksums(tag, ctx):
+    """({file name: sha256}, '') for a release, or ({}, a plain sentence) when the list cannot be had."""
+    import urllib.request
+    import urllib.error
+    req = urllib.request.Request(editor_checksums_url(tag), headers={
+        'User-Agent': 'MediaMTX-WebEditor/' + CURRENT_VERSION})
+    try:
+        with urllib.request.urlopen(req, timeout=20, context=ctx) as resp:
+            sums = parse_checksums(resp.read(65536).decode('utf-8', 'replace'))
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return {}, (f'Release {tag} has no checksum list ({EDITOR_CHECKSUMS_ASSET}) yet, so the editor cannot '
+                        'check the download. Nothing was changed. A new release gets its list a few minutes '
+                        'after it is published: try again then.')
+        return {}, (f'The checksum list for release {tag} could not be downloaded (HTTP {e.code}). '
+                    'Nothing was changed.')
+    except Exception as e:
+        print(f'WARNING: editor update: checksum list for {tag} not downloaded: {e}', flush=True)
+        return {}, (f'The checksum list for release {tag} could not be downloaded. Nothing was changed. '
+                    'The reason is in the editor log.')
+    if EDITOR_FILE_NAME not in sums:
+        return {}, (f'The checksum list for release {tag} has no entry for {EDITOR_FILE_NAME}. '
+                    'Nothing was changed.')
+    return sums, ''
+
 @app.route('/api/update/apply', methods=['POST'])
 @admin_required
 def apply_update():
@@ -15000,8 +15221,12 @@ def apply_update():
                 return jsonify({'success': False, 'error':
                                 f'The newest release is {ref}, which is not newer than this editor '
                                 f'({CURRENT_VERSION}). Nothing was changed.'}), 400
+            release_sums, sums_problem = fetch_editor_checksums(ref, ctx)
+            if sums_problem:
+                return jsonify({'success': False, 'error': sums_problem}), 400
         else:
             ref = channel
+            release_sums = None  # the dev channel has no list (see EDITOR_CHECKSUMS_ASSET)
         source_url = raw_url_for_ref(ref)
 
         # Step 1: Download the new version
@@ -15011,6 +15236,12 @@ def apply_update():
 
         with urllib.request.urlopen(req, timeout=30, context=ctx) as response:
             new_code = response.read()
+
+        if release_sums is not None and sha256_hex(new_code) != release_sums[EDITOR_FILE_NAME]:
+            print(f'WARNING: editor update refused, the download does not match the checksum of release {ref}', flush=True)
+            return jsonify({'success': False, 'error':
+                            f'The downloaded editor does not match the checksum published with release {ref}. '
+                            'Nothing was changed.'}), 400
 
         if len(new_code) < 1000:
             return jsonify({'success': False, 'error': 'Downloaded file too small, aborting (possible download error)'}), 400
@@ -15080,7 +15311,9 @@ def apply_update():
                 'User-Agent': 'MediaMTX-WebEditor/' + CURRENT_VERSION})
             with urllib.request.urlopen(sreq, timeout=20, context=ctx) as sresp:
                 sidecar_code = sresp.read()
-            if len(sidecar_code) > 500 and b'ST0601' in sidecar_code:
+            if release_sums is not None and sha256_hex(sidecar_code) != release_sums.get(EDITOR_SIDECAR_NAME):
+                print(f'WARNING: {EDITOR_SIDECAR_NAME} not synced: it does not match the checksum of release {ref}', flush=True)
+            elif len(sidecar_code) > 500 and b'ST0601' in sidecar_code:
                 with open(KLV_SIDECAR, 'wb') as sf:
                     sf.write(sidecar_code)
                 os.chmod(KLV_SIDECAR, 0o755)
@@ -16402,10 +16635,23 @@ def schedule_editor_self_restart(delay=1.5):
 # --- End privileged-operation helpers ------------------------------------
 
 
+def _safe_tar_members(tar, dest):
+    """The members of a MediaMTX download that are safe to unpack into dest: plain files and folders whose
+    path stays inside dest. A link, a device file or a path that climbs out ("../x", "/etc/x") is skipped."""
+    root = os.path.realpath(dest)
+    for member in tar.getmembers():
+        if not (member.isfile() or member.isdir()):
+            continue
+        target = os.path.realpath(os.path.join(root, member.name))
+        if target != root and not target.startswith(root + os.sep):
+            continue
+        yield member
+
 @app.route('/api/mediamtx/version/upgrade', methods=['POST'])
 @admin_required
 def upgrade_mediamtx():
     """Upgrade MediaMTX binary - preserves config YAML"""
+    upgrade_work_dir = None  # private folder for the download; removed when this call ends (ops #2845)
     try:
         import urllib.request
         import ssl
@@ -16465,8 +16711,12 @@ def upgrade_mediamtx():
 
         # Step 2: Download new version (service keeps running until the swap)
         print(f"UPGRADE: Downloading {download_url}...", flush=True)
-        tmp_tar = '/tmp/mediamtx_upgrade.tar.gz'
-        tmp_dir = '/tmp/mediamtx_upgrade'
+        # A new folder only this account can enter (mode 700), with a name nobody can guess. The old fixed
+        # names in /tmp let any other user on the box put a link there first and make root write or unpack
+        # into a place of their choice (ops #2845).
+        upgrade_work_dir = tempfile.mkdtemp(prefix='mediamtx_upgrade_')
+        tmp_tar = os.path.join(upgrade_work_dir, 'mediamtx.tar.gz')
+        tmp_dir = os.path.join(upgrade_work_dir, 'unpacked')
         
         req = urllib.request.Request(download_url, headers={
             'User-Agent': 'MediaMTX-WebEditor/' + CURRENT_VERSION
@@ -16504,12 +16754,13 @@ def upgrade_mediamtx():
             f.write(tar_bytes)
 
         # Step 5: Extract binary
-        if os.path.exists(tmp_dir):
-            shutil.rmtree(tmp_dir)
-        os.makedirs(tmp_dir)
-        
+        os.makedirs(tmp_dir, mode=0o700)
+
         with tarfile.open(tmp_tar, 'r:gz') as tar:
-            tar.extractall(tmp_dir)
+            # filter='data' (Python 3.12, and the 3.8-3.11 security releases) is a second guard on top of
+            # _safe_tar_members(): no setuid bits, no owner change.
+            tar.extractall(tmp_dir, members=_safe_tar_members(tar, tmp_dir),
+                           **({'filter': 'data'} if hasattr(tarfile, 'data_filter') else {}))
         
         # Find the mediamtx binary in extracted files
         new_binary = os.path.join(tmp_dir, 'mediamtx')
@@ -16562,9 +16813,7 @@ def upgrade_mediamtx():
         upgrade_marker['binary_backup'] = backup_path
         _json_file_write(UPGRADE_MARKER_FILE, upgrade_marker)
 
-        # Step 9: Clean up
-        os.remove(tmp_tar)
-        shutil.rmtree(tmp_dir)
+        # Step 9: the private download folder is removed in the finally block below.
 
         # Step 10: Start MediaMTX with existing config, and confirm it STAYS up.
         # This has to stand on its own: previously a bad swap was only ever
@@ -16636,6 +16885,9 @@ def upgrade_mediamtx():
         except Exception:
             pass
         return jsonify({'success': False, 'error': str(e)}), 500
+    finally:
+        if upgrade_work_dir:
+            shutil.rmtree(upgrade_work_dir, ignore_errors=True)
 
 @app.route('/api/mediamtx/version/test', methods=['POST'])
 @admin_required
