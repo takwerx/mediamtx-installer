@@ -67,7 +67,7 @@ class PlayerPage(PlaybackCase):
         out = io.StringIO()
         with mock.patch.object(self.mod, 'js_string', side_effect=RuntimeError(SECRET_DETAIL)), \
                 contextlib.redirect_stdout(out):
-            r = self.client('viewer').get('/api/recordings/play/clip1.ts')
+            r = self.client('admin').get('/api/recordings/play/clip1.ts')
         self.assertEqual(r.status_code, 500)
         self.assertNotIn(SECRET_DETAIL, r.get_data(as_text=True))
         self.assertIn(SECRET_DETAIL, out.getvalue())
@@ -75,7 +75,8 @@ class PlayerPage(PlaybackCase):
     def test_player_page_uses_the_name_from_the_folder_listing(self):
         # os.walk lists the file; the page must be built from that listed entry.
         listed = 'cam one [Alpha] (north) 2026.12.11.mp4'
-        for role in ('viewer', 'admin'):
+        # The Recordings tab is an admin tab (ops #2819).
+        for role in ('admin',):
             with self.subTest(role=role):
                 r = self.client(role).get('/api/recordings/play/' + quote(listed, safe=''))
                 self.assertEqual(r.status_code, 200)
