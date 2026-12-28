@@ -53,10 +53,10 @@ VIEWER = {
     'api_playback_mode_get', 'whep_authenticated', 'api_share_links_generate',
     'api_share_mode_set', 'api_share_links_list',
 }
-# The one route that is added with a call and not with a decorator: the public watch page.
-CALL_FORM_ROUTES = {'_watch_stream_impl'}
+# The routes that are added with a call and not with a decorator: the watch page and its video.
+CALL_FORM_ROUTES = {'_watch_stream_impl', '_watch_hls_impl'}
 # Endpoint names that differ from the function name (the watch page) or are Flask's own.
-PUBLIC_ENDPOINTS = PUBLIC | {'watch_stream', 'static'}
+PUBLIC_ENDPOINTS = PUBLIC | {'watch_stream', 'watch_hls', 'static'}
 
 ADMIN_CHECKS = {'admin_required', 'admin_api_required'}
 
