@@ -191,6 +191,7 @@ sudo ./ubuntu-22.04/Ubuntu_22.04_Install_MediaMTX_Caddy.sh
 | **RTSPS** | 8322/tcp | Encrypted RTSP (after enabling) |
 | **HLS** | 8888/tcp | Browser playback |
 | **SRT** | 8890/udp | Low-latency, reliable |
+| **WebRTC over TCP** | 8189/tcp | Browser playback when a gateway or firewall blocks UDP (only when the option is on) |
 
 ### MPEG-TS Demuxing (v2.0.0+)
 
@@ -235,11 +236,14 @@ The scripts automatically configure these ports:
 - **8322/tcp** - RTSPS (after enabling encryption)
 - **8888/tcp** - HLS
 - **8890/udp** - SRT
+- **8189/tcp** - WebRTC over TCP (only when WebRTC and "Also allow WebRTC over TCP" are both on; the console opens it in ufw or firewalld and closes it when the option is turned off)
 - **8000/udp** - RTP
 - **8001/udp** - RTCP
 - **5000/tcp** - Web editor
 - **80/tcp** - HTTP (only if using Caddy)
 - **443/tcp** - HTTPS (only if using Caddy)
+
+The scripts only configure the firewall on the server itself. Behind a cloud firewall, security group, gateway or relay, you must also open 8189/tcp there.
 
 ---
 
