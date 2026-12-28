@@ -133,6 +133,12 @@ Re-running an installer is how people update MediaMTX: the script fetches `relea
   - ⚠️ TAK Video Restreamer (`app/api/streams.py`, upstream code pinned by infra-TAK) reads `readers` too. Not ours; check it at the next TVR pin move.
 - ✅ verified 2026-12-01 on the same box, v1.22.0 refuses at start (the service would not come up): `sourceRedirect` or `fallback` with a user name, with or without a password (`RTSP redirect URLs must not contain a username or password`), and one whose scheme is not lowercase, `RTSP://` or `Rtsp://` (`RTSP redirect URLs must have a lowercase scheme`). A `fallback` that is a path (`/cam2`) or a plain `rtsp://` URL is accepted. A `source:` with `user:pass@` is accepted. An uppercase scheme in `source:` is refused in v1.22.0 with `unsupported source type`; that case is not checked by the editor. The editor's raw YAML save and validate now warn about the first two and still save, because older MediaMTX accepts them. A `sourceRedirect` set while `source` is not `redirect` is refused too (`'sourceRedirect' is useless when source is not 'redirect'`).
 
+### 1.9 The `hlsviewer` read-only user (ops #2849)
+- The web editor's Watch button on a direct (not proxied) address and the share-link page read this user from `authInternalUsers` in `mediamtx.yml` (`get_hlsviewer_credential`, served at `/api/hlsviewer-credential`). With no such user the page says "Viewer credential not loaded" and no player opens. The Ubuntu installer has always written it; the Rocky 9 installer did not until ops #2849.
+- ✅ verified 2026-12-28 on a throwaway Rocky 9 box (fresh install from the ops #2849 branch, MediaMTX v1.23.0): the yml holds `hlsviewer` with a random 16-character password and only the `read` action; the editor answers `/api/hlsviewer-credential` 200 for an admin; in a real Chromium reached by the box's LAN address, Watch opens the player and the video plays (640x360, time moves). The same HLS address with no login answers 401.
+- ✅ verified 2026-12-28 on the same box: MediaMTX lets `127.0.0.1` read with no login (the `any` user is limited to loopback), so an HLS check from the box itself proves nothing about the viewer login. Test through the box's LAN address.
+- ⚠️ Rocky boxes installed before the fix keep their yml without `hlsviewer`: re-running the installer on a kept config does not edit it (see 1.7).
+
 ---
 
 ## 2. Distribution and updates (GitHub)
