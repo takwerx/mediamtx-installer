@@ -227,6 +227,23 @@ def set_dev_baseline(h):
     except OSError:
         pass
 
+
+def clear_dev_baseline():
+    """Forget the saved dev baseline. It describes the dev file we last pulled, so it is only true while
+    that file is the one installed. A Rollback or a main-channel update puts another file there: with the
+    baseline left in place, the dev check kept saying "up to date" (ops #2939). With no baseline the dev
+    check offers an update, and the next dev pull records a new one. Never raises: a rollback must not stop
+    because a baseline file could not be removed."""
+    try:
+        os.remove(DEV_BASELINE_FILE)
+        return
+    except FileNotFoundError:
+        return
+    except OSError:
+        pass
+    # Cannot remove it (a folder we may not change): an empty baseline reads the same as none.
+    set_dev_baseline(None)
+
 # --- GitHub "latest release" lookups (ops #1214) -----------------------------
 # GitHub lets an unauthenticated address make 60 API calls an hour. A shared
 # address (an office, a test lab, a customer's NAT) runs out, and the Version
@@ -15597,9 +15614,12 @@ def apply_update():
         # Step 6b: On dev channel, record the pulled file's hash as the baseline so
         # the dashboard reads "up to date" until the dev branch actually moves again
         # (the on-disk file gets mutated by ensure_overlay, so we can't re-hash it).
-        if get_update_channel() == 'dev':
+        if channel == 'dev':
             import hashlib
             set_dev_baseline(hashlib.sha256(new_code).hexdigest())
+        else:
+            # The installed file is a release now, not the dev build the baseline describes (ops #2939)
+            clear_dev_baseline()
 
         # Step 6c: Sync the KLV->CoT sidecar from the same channel branch. The updater
         # only fetches the editor file, but the KLV feature needs klv-to-cot.py present;
@@ -16100,6 +16120,10 @@ def rollback_webeditor():
         # The older file may pin other package versions than the venv holds. Tell it not to try a rebuild
         # that cannot pass (ops #1601). Never stops the rollback.
         venv_refresh_for_rollback(backup_path, restored_version)
+
+        # The saved dev baseline described the file the Rollback just replaced. Without this the dev
+        # channel check said "up to date" while the older file ran (ops #2939). Never stops the rollback.
+        clear_dev_baseline()
 
         # Restart onto the restored file (after the response goes out)
         restarted = schedule_editor_self_restart()
