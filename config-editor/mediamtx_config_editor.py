@@ -19978,8 +19978,38 @@ def patch_rtsp_demux_default(config_file=None, version=None):
         print("✓ Added rtspDemuxMpegts: true to pathDefaults (MPEG-TS unwrapping for RTSP sources)")
 
 
+HLSVIEWER_USER_RE = re.compile(r'(?m)^[ \t]*-[ \t]*user:[ \t]*["\']?hlsviewer["\']?[ \t]*(#.*)?$')
+AUTH_METHOD_RE = re.compile(r'(?m)^authMethod:[ \t]*["\']?([A-Za-z]+)')
+
+
+def add_hlsviewer_user(text, password=None):
+    """mediamtx.yml text with the read-only `hlsviewer` user, when it has none. Else the text as it is.
+
+    The console plays a stream with that sign-in (Watch, share links, /api/hlsviewer-credential). The
+    Ubuntu installer has always written it. The Rocky 9 installer did not until 2.1.29, so a box
+    installed before that has no viewer: Watch stops with "Viewer credential not loaded" and
+    /watch/NAME answers 503 (ops #2849). Same entry as the installers write: read only, no IP limit,
+    a random 16 character password.
+
+    Left alone: a file that has the user (in any quoting), a file that does not use MediaMTX's own user
+    list (authMethod http or jwt: the list is not read, a user there would mean nothing), and a file with no
+    block `authInternalUsers:` list to add to (an operator's own layout: we do not guess).
+    """
+    if HLSVIEWER_USER_RE.search(text):
+        return text
+    method = AUTH_METHOD_RE.search(text)
+    if method and method.group(1) != 'internal':
+        return text
+    if password is None:
+        alphabet = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'
+        password = ''.join(secrets.choice(alphabet) for _ in range(16))
+    entry = ['- user: hlsviewer', f'  pass: {password}', '  ips: []', '  permissions:', '  - action: read']
+    new_lines = with_auth_user_entry(text.splitlines(keepends=True), entry, 'HLS PLAYER')
+    return text if new_lines is None else ''.join(new_lines)
+
+
 def patch_startup_config(config_file=None, version=None):
-    """The two start-up text patches above in ONE write of mediamtx.yml (ops #2635).
+    """The start-up text patches above in ONE write of mediamtx.yml (ops #2635).
 
     MediaMTX ignores a change that comes within 1 second of its last reload (confwatcher.go,
     v1.22.1), so two writes back to back can leave it on the config from before the second one.
@@ -19989,10 +20019,15 @@ def patch_startup_config(config_file=None, version=None):
         text = f.read()
     new_text, removed = strip_legacy_live_path(text)
     new_text = add_rtsp_demux_default(new_text, version or mtx_binary_version())
+    with_viewer = add_hlsviewer_user(new_text)
+    viewer_added = with_viewer != new_text
+    new_text = with_viewer
     if new_text == text:
         return
     backup_config_file('the start-up auto-patches')
     write_config_text_atomic(new_text, config_file)
+    if viewer_added:
+        print("✓ Added the read-only hlsviewer user to mediamtx.yml (the console's Watch button and share links sign in with it)")
     if removed:
         print("✓ Removed legacy FFmpeg ~^live/(.+)$ path from mediamtx.yml (no longer needed with MPEG-TS demuxing)")
     if 'rtspDemuxMpegts' in new_text and 'rtspDemuxMpegts' not in text:
