@@ -19978,17 +19978,127 @@ def patch_rtsp_demux_default(config_file=None, version=None):
         print("✓ Added rtspDemuxMpegts: true to pathDefaults (MPEG-TS unwrapping for RTSP sources)")
 
 
-def patch_startup_config(config_file=None, version=None):
-    """The two start-up text patches above in ONE write of mediamtx.yml (ops #2635).
+# ops #2873: a reverse proxy on this server (the Rocky 9 Caddy setup sends /hls and /webrtc to
+# MediaMTX) reaches MediaMTX from 127.0.0.1. MediaMTX checks the real client (X-Forwarded-For) only
+# when the proxy's address is in that server's trusted-proxy list; else it checks the request as
+# localhost. New installs write these lists; a mediamtx.yml from Rocky installer v2.1.7 or older has
+# them all empty, and Update Now replaces only this editor file. So the editor fills them at start,
+# the same lines a new Rocky 9 install has, but only in a file where no list holds an entry: a list
+# that holds one is the installer's or the operator's, and the file is left as it is.
+TRUSTED_PROXY_KEYS = ('hlsTrustedProxies', 'webrtcTrustedProxies', 'apiTrustedProxies',
+                      'metricsTrustedProxies', 'pprofTrustedProxies', 'playbackTrustedProxies')
+TRUSTED_PROXY_VALUE = '["127.0.0.1", "::1"]'
+_TRUSTED_PROXY_LINE = re.compile(r'''^(["']?)((?:hls|webrtc|api|metrics|pprof|playback)TrustedProxies)["']?[ \t]*:(.*)$''')
+
+
+def mtx_binary_knows_key(key, path=None):
+    """True when the MediaMTX program holds the setting name `key` (Go keeps each field name in the
+    program). MediaMTX refuses a config with a name it does not know, so a missing setting is added
+    only when this is True. Reads the file in blocks; None when it cannot be read."""
+    needle = key.encode()
+    tail = b''
+    try:
+        with open(path or MEDIAMTX_BINARY, 'rb') as f:
+            while True:
+                block = f.read(1 << 20)
+                if not block:
+                    return False
+                if needle in tail + block:
+                    return True
+                tail = block[-(len(needle) - 1):]
+    except OSError:
+        return None
+
+
+def add_trusted_proxies(text, knows_key=None):
+    """mediamtx.yml text with 127.0.0.1 and ::1 in the six trusted-proxy lists, when none of them
+    holds an entry. Returns (text, added, note).
+
+    added: the setting names that were filled or added. note: a line for the log when something was
+    not done, else None. A list that is empty (`[]`, no value, null) gets the two addresses on the
+    same line (a comment after it stays). A setting that is not in the file is added at the end, but
+    only when `knows_key(name)` says the installed MediaMTX knows it. Not changed at all: a file
+    where any list holds an entry (`[...]` or `- item` lines), or where a list is in a form this does
+    not read (brackets over several lines, a quoted name, a name that is there two times, a plain
+    value): that file is returned as it is."""
+    knows_key = knows_key or mtx_binary_knows_key
+    lines = text.splitlines(keepends=True)
+    where = {}
+    odd = set()
+    for i, line in enumerate(lines):
+        m = _TRUSTED_PROXY_LINE.match(line.rstrip('\r\n'))
+        if m:
+            where.setdefault(m.group(2), []).append(i)
+            if m.group(1):
+                odd.add(m.group(2))
+    empty = {}
+    for key, idx in where.items():
+        if len(idx) > 1 or key in odd:
+            odd.add(key)
+            continue
+        i = idx[0]
+        rest = _TRUSTED_PROXY_LINE.match(lines[i].rstrip('\r\n')).group(3)
+        m = re.match(r'^(.*?)(?:(?<![^ \t])(#.*))?$', rest)     # YAML: a comment starts at a # after a space
+        value, comment = m.group(1).strip(), m.group(2) or ''
+        if value in ('', 'null', '~'):
+            nxt = next((l for l in lines[i + 1:] if l.strip() and not l.lstrip().startswith('#')), '')
+            if re.match(r'^[ \t]*-([ \t]|$)', nxt.rstrip('\r\n')):
+                return text, [], None                     # `- item` lines: the list holds an entry
+            if nxt[:1] in (' ', '\t'):
+                odd.add(key)
+            else:
+                empty[key] = (i, comment)
+        elif re.match(r'^\[[ \t]*\]$', value):
+            empty[key] = (i, comment)
+        elif re.match(r'^\[.*\]$', value):
+            return text, [], None                         # the list holds an entry: not ours to change
+        else:
+            odd.add(key)
+    if odd:
+        return text, [], ('not changed: %s written in a form the editor does not change. Set each to %s '
+                          '(keep your own entries), then restart MediaMTX (ops #2873)'
+                          % (', '.join(k for k in TRUSTED_PROXY_KEYS if k in odd), TRUSTED_PROXY_VALUE))
+    added = []
+    for key, (i, comment) in empty.items():
+        end = lines[i][len(lines[i].rstrip('\r\n')):]
+        lines[i] = '%s: %s%s%s' % (key, TRUSTED_PROXY_VALUE, ('  ' + comment) if comment else '', end)
+        added.append(key)
+    missing = [k for k in TRUSTED_PROXY_KEYS if k not in where]
+    known = {k: knows_key(k) for k in missing}
+    unknown = [k for k in missing if known[k] is not True]
+    new = [k for k in missing if known[k] is True]
+    if new:
+        if lines and not lines[-1].endswith('\n'):
+            lines[-1] += '\n'
+        lines.append('\n# Added by the MediaMTX web editor: requests that come through a reverse proxy on this\n'
+                     '# server (Caddy) are checked as the real client, not as localhost.\n')
+        lines += ['%s: %s\n' % (k, TRUSTED_PROXY_VALUE) for k in new]
+        added += new
+    note = None
+    if any(known[k] is None for k in unknown):
+        note = ('not added: %s (could not read the MediaMTX program to check that it knows %s) (ops #2873)'
+                % (', '.join(unknown), 'it' if len(unknown) == 1 else 'them'))
+    elif unknown:
+        note = ('not added: %s (this MediaMTX does not know %s; update MediaMTX, then restart the editor) (ops #2873)'
+                % (', '.join(unknown), 'it' if len(unknown) == 1 else 'them'))
+    added = [k for k in TRUSTED_PROXY_KEYS if k in added]
+    return ''.join(lines), added, note
+
+
+def patch_startup_config(config_file=None, version=None, knows_key=None):
+    """The start-up text patches above in ONE write of mediamtx.yml (ops #2635).
 
     MediaMTX ignores a change that comes within 1 second of its last reload (confwatcher.go,
     v1.22.1), so two writes back to back can leave it on the config from before the second one.
-    One read, both edits, one atomic write, one reload."""
+    One read, every edit, one atomic write, one reload."""
     config_file = config_file or CONFIG_FILE
     with open(config_file, 'r') as f:
         text = f.read()
     new_text, removed = strip_legacy_live_path(text)
     new_text = add_rtsp_demux_default(new_text, version or mtx_binary_version())
+    new_text, proxies, proxy_note = add_trusted_proxies(new_text, knows_key)
+    if proxy_note:
+        print(f"WARNING: trusted proxy settings in mediamtx.yml {proxy_note}", flush=True)
     if new_text == text:
         return
     backup_config_file('the start-up auto-patches')
@@ -19997,6 +20107,11 @@ def patch_startup_config(config_file=None, version=None):
         print("✓ Removed legacy FFmpeg ~^live/(.+)$ path from mediamtx.yml (no longer needed with MPEG-TS demuxing)")
     if 'rtspDemuxMpegts' in new_text and 'rtspDemuxMpegts' not in text:
         print("✓ Added rtspDemuxMpegts: true to pathDefaults (MPEG-TS unwrapping for RTSP sources)")
+    if proxies:
+        print("✓ Added 127.0.0.1 and ::1 to the trusted proxy settings of mediamtx.yml (%s), the same as a new "
+              "install has. A request through a reverse proxy on this server (Caddy) is now checked as the real "
+              "client, not as localhost; a viewer or sender with no user and password there now needs one "
+              "(ops #2873)" % ', '.join(proxies), flush=True)
 
 
 if __name__ == '__main__':
@@ -20037,6 +20152,8 @@ if __name__ == '__main__':
     #  - enable rtspDemuxMpegts under pathDefaults, on MediaMTX versions that have the key (v1.17.0
     #    and later). Without it, RTSP sources wrapping H264 in MPEG-TS show as "1 track (MPEG-TS)"
     #    and HLS playback fails.
+    #  - fill the six trusted-proxy lists when none holds an entry, as a new install has them (ops #2873:
+    #    Update Now replaces only this file, so an old Rocky 9 config does not get them otherwise).
     try:
         patch_startup_config()
     except Exception as e:
