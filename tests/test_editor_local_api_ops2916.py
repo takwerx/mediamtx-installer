@@ -47,6 +47,11 @@ REST = """authInternalUsers:
   - action: api
   - action: metrics
   - action: pprof
+- user: hlsviewer
+  pass: ViewerPass1234567
+  ips: []
+  permissions:
+  - action: read
 hls: yes
 hlsAddress: :8888
 hlsTrustedProxies: ['127.0.0.1']
