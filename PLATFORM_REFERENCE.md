@@ -141,6 +141,13 @@ Re-running an installer is how people update MediaMTX: the script fetches `relea
 - ✅ verified 2026-12-28 on the same box: MediaMTX lets `127.0.0.1` read with no login (the `any` user is limited to loopback), so an HLS check from the box itself proves nothing about the viewer login. Test through the box's LAN address.
 - ⚠️ Rocky boxes installed before the fix keep their yml without `hlsviewer`: re-running the installer on a kept config does not edit it (see 1.7).
 
+### 1.10 Trusted proxy lists (ops #2873)
+- 📖 source-checked 2026-12-28 (upstream `main`; the v1.23.0 tag itself was not compared): the keys are `apiTrustedProxies`, `metricsTrustedProxies`, `pprofTrustedProxies`, `playbackTrustedProxies`, `hlsTrustedProxies` and `webrtcTrustedProxies` (also `rtsp`, `rtmp` and `moq`, which we do not set). Each is a list of IP addresses or CIDR ranges. The default, and a key that is not in the file, is an empty list.
+- 📖 source-checked 2026-12-28: the HLS and WebRTC servers take the client address from `X-Forwarded-For` only when the request comes from an address in the list. With an empty list, a request that a reverse proxy on the same server passes on has the client address `127.0.0.1` or `::1`, and `authInternalUsers` entries that are limited to loopback apply to it. With the proxy in the list, the real client address is used for the `ips` check and sign-in.
+- What we do: both installers write `127.0.0.1` and `::1` into the six lists of a new config. On Rocky 9 a config that is kept gets them when they are missing, and the Rocky Caddy setup checks them before it changes Caddy (shared block `mtx_trusted_proxies`; tests in `tests/test_rocky_kept_config_proxies_ops2873.py`). Entries an operator added stay. A list written over several lines in brackets is not changed; the scripts say so.
+- The web editor talks to MediaMTX on `127.0.0.1` directly and sends no `X-Forwarded-For`, so MediaMTX still sees it as loopback.
+- ⚠️ MediaMTX has no "check this config" command. The only proof that it accepts a changed file is that the service stays up after a restart; the scripts restore the backup when it does not.
+
 ---
 
 ## 2. Distribution and updates (GitHub)

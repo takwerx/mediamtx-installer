@@ -305,6 +305,244 @@ site_had_api_proxy() {
 }
 # <<< site_had_api_proxy
 
+# >>> mtx_trusted_proxies
+# Requests that come through a reverse proxy on this server (Caddy) reach MediaMTX from localhost.
+# MediaMTX checks them as the real client only when the proxy's address is in its trusted-proxy
+# lists. A new install gets these lists in Step 6. A configuration that is kept may be older than
+# that, so these functions look at the six lists (hls, webrtc, api, metrics, pprof, playback) and
+# add 127.0.0.1 and ::1 where they are missing. Nothing else in the file is changed, and entries
+# the operator put in a list stay (ops #2873).
+#
+# mtx_trusted_proxies_scan MODE FILE
+#   missing     prints the lists that do not hold both addresses, one per line
+#   unset       the same, but only the lists that are in the file
+#   unreadable  prints the lists written in a form these functions do not change (a list in
+#               brackets over several lines, a quoted key, a key that is there twice, a plain value)
+#   fix         prints the file with the addresses added
+mtx_trusted_proxies_scan() {
+    awk -v mode="$1" '
+        function trim(s) { gsub(/^[ \t\r]+|[ \t\r]+$/, "", s); return s }
+        function note(item) {
+            item = trim(item)
+            if (item == "") return
+            if (quote == "" && item ~ /^["\047]/) quote = substr(item, 1, 1)
+            gsub(/^["\047]|["\047]$/, "", item)
+            if (item == "127.0.0.1" || item == "127.0.0.1/32" || item == "127.0.0.0/8") has4 = 1
+            if (item == "::1" || item == "::1/128") has6 = 1
+        }
+        function out(s) { if (mode == "fix") print s }
+        function keyof(s,   k) {
+            if (!match(s, /^["\047]?[A-Za-z]+TrustedProxies["\047]?[ \t]*:/)) return ""
+            klen = RLENGTH
+            k = substr(s, 1, klen)
+            gsub(/["\047 \t:]/, "", k)
+            return k
+        }
+        BEGIN {
+            n = split("hls webrtc api metrics pprof playback", names, " ")
+            for (i = 1; i <= n; i++) want[names[i] "TrustedProxies"] = 1
+        }
+        { line[NR] = $0 }
+        END {
+            # A key that is in the file two times is not changed in any of its places.
+            for (i = 1; i <= NR; i++) {
+                key = keyof(line[i])
+                if (key != "") times[key]++
+            }
+            i = 1
+            while (i <= NR) {
+                l = line[i]
+                key = keyof(l)
+                if (key == "" || !(key in want)) { out(l); i++; continue }
+                if (times[key] > 1 || l ~ /^["\047]/) { seen[key] = 1; bad[key] = 1; out(l); i++; continue }
+                seen[key] = 1
+                v = trim(substr(l, klen + 1))
+                has4 = 0; has6 = 0; quote = ""
+
+                # One line: key: [a, b]   (a comment may follow)
+                if (substr(v, 1, 1) == "[") {
+                    op = index(l, "[")
+                    tail = substr(l, op + 1)
+                    cl = index(tail, "]")
+                    after = (cl > 0) ? trim(substr(tail, cl + 1)) : ""
+                    if (cl == 0 || (after != "" && substr(after, 1, 1) != "#")) { bad[key] = 1; out(l); i++; continue }
+                    inner = substr(tail, 1, cl - 1)
+                    m = split(inner, part, ",")
+                    for (j = 1; j <= m; j++) note(part[j])
+                    if (has4 && has6) { ok[key] = 1; out(l); i++; continue }
+                    if (quote == "") quote = "\""
+                    add = ""
+                    if (!has4) add = quote "127.0.0.1" quote
+                    if (!has6) add = add (add == "" ? "" : ", ") quote "::1" quote
+                    body = inner
+                    sub(/[ \t]+$/, "", body)
+                    if (trim(body) == "") body = add
+                    else if (body ~ /,$/) body = body " " add
+                    else body = body ", " add
+                    out(substr(l, 1, op) body substr(tail, cl))
+                    i++; continue
+                }
+
+                # No value on the line: the list is the "- item" lines below it, or there is none.
+                if (v == "" || substr(v, 1, 1) == "#" || v ~ /^(null|~)([ \t]+#.*)?$/) {
+                    # Comment lines and empty lines may be between the items. A line that is
+                    # indented and is not an item means a form that is not changed here.
+                    j = i + 1; cnt = 0; lead = ""; last = i; odd = 0
+                    while (j <= NR) {
+                        item = line[j]
+                        if (item ~ /^[ \t\r]*$/ || item ~ /^[ \t]*#/) { j++; continue }
+                        if (item ~ /^[ \t]*-[ \t]/ || item ~ /^[ \t]*-[\r]?$/) {
+                            match(item, /^[ \t]*-[ \t]*/)
+                            if (cnt == 0) lead = substr(item, 1, RLENGTH)
+                            item = substr(item, RLENGTH + 1)
+                            sub(/[ \t]+#.*$/, "", item)
+                            note(item)
+                            cnt++; last = j; j++; continue
+                        }
+                        if (item ~ /^[ \t]/) odd = 1
+                        break
+                    }
+                    if (odd) { bad[key] = 1; out(l); i++; continue }
+                    if (cnt > 0) {
+                        for (k = i; k <= last; k++) out(line[k])
+                        if (has4 && has6) ok[key] = 1
+                        else {
+                            if (quote == "") quote = "\047"
+                            if (lead !~ /[ \t]$/) lead = lead " "
+                            if (!has4) out(lead quote "127.0.0.1" quote)
+                            if (!has6) out(lead quote "::1" quote)
+                        }
+                        i = last + 1; continue
+                    }
+                    comment = ""
+                    if (index(v, "#") > 0) comment = "  " substr(v, index(v, "#"))
+                    out(key ": [\"127.0.0.1\", \"::1\"]" comment)
+                    i++; continue
+                }
+
+                bad[key] = 1; out(l); i++
+            }
+            first = 1
+            for (i = 1; i <= n; i++) {
+                key = names[i] "TrustedProxies"
+                if (!(key in seen)) {
+                    if (first) {
+                        out("")
+                        out("# Added by the MediaMTX installer: requests that come through a reverse proxy on this")
+                        out("# server (Caddy) are checked as the real client, not as localhost.")
+                        first = 0
+                    }
+                    out(key ": [\"127.0.0.1\", \"::1\"]")
+                }
+                if (mode == "missing" && !(key in ok)) print key
+                if (mode == "unset" && (key in seen) && !(key in ok)) print key
+                if (mode == "unreadable" && (key in bad)) print key
+            }
+        }
+    ' "$2"
+}
+# Adds the addresses to FILE. Writes a copy and renames it over the original, so the file is never
+# half written. Returns 0 when the file was changed, 1 when it was not (nothing to do, or the lists
+# that are left are in a form it does not change: ask mtx_trusted_proxies_scan missing).
+mtx_ensure_trusted_proxies() {
+    local cfg=$1
+    if [ -z "$(mtx_trusted_proxies_scan missing "$cfg")" ]; then
+        return 1
+    fi
+    cp -p "$cfg" "$cfg.new" || return 1
+    if ! mtx_trusted_proxies_scan fix "$cfg" > "$cfg.new" || [ ! -s "$cfg.new" ] || cmp -s "$cfg" "$cfg.new"; then
+        rm -f "$cfg.new"
+        return 1
+    fi
+    sync "$cfg.new" 2> /dev/null || true
+    if ! mv -f "$cfg.new" "$cfg"; then
+        rm -f "$cfg.new"
+        return 1
+    fi
+    if command -v restorecon > /dev/null 2>&1; then
+        restorecon "$cfg" > /dev/null 2>&1 || true
+    fi
+    return 0
+}
+# <<< mtx_trusted_proxies
+
+# >>> mtx_proxy_guard
+# mtx_proxy_guard CONFIG: run this before Caddy sends /hls, /webrtc and /metrics to MediaMTX. It makes
+# sure MediaMTX checks those requests as the real client and not as localhost (see mtx_trusted_proxies
+# above). Returns 0 when the six lists hold 127.0.0.1 and ::1: they did already, or they were added
+# and MediaMTX runs with them. Returns 1 when that is not so. The configuration is then as it was
+# before the call, and the caller must not go on (ops #2873).
+mtx_proxy_guard() {
+    local cfg=$1 left bad backup_dir backup
+    local limit=${MTX_HEALTH_SECONDS:-25} stable=${MTX_HEALTH_STABLE:-6} step=${MTX_HEALTH_STEP:-1} i=0 ok=0
+    left=$(mtx_trusted_proxies_scan missing "$cfg" | tr '\n' ' ')
+    if [ -z "$left" ]; then
+        return 0
+    fi
+    echo ""
+    echo "MediaMTX trusted proxy settings: 127.0.0.1 and ::1 are missing in: $left"
+    bad=$(mtx_trusted_proxies_scan unreadable "$cfg" | tr '\n' ' ')
+    if [ -n "$bad" ]; then
+        echo "ERROR: this script cannot add them: these settings are written in a form it does not change: $bad"
+        echo "  Write each of them in $cfg on one line, like this (keep your own entries in the list):"
+        echo "      hlsTrustedProxies: [\"127.0.0.1\", \"::1\"]"
+        echo "  Then run: systemctl restart mediamtx    and run this script again."
+        echo "  Nothing was changed."
+        return 1
+    fi
+    backup_dir="$(dirname "$cfg")/mediamtx_backups"
+    backup="$backup_dir/mediamtx.yml.$(date +%Y%m%d_%H%M%S)"
+    if ! mkdir -p "$backup_dir" || ! cp -p "$cfg" "$backup"; then
+        echo "ERROR: could not make a backup of $cfg, so it was not changed."
+        return 1
+    fi
+    mtx_ensure_trusted_proxies "$cfg" || true
+    left=$(mtx_trusted_proxies_scan missing "$cfg" | tr '\n' ' ')
+    if [ -n "$left" ]; then
+        if ! cmp -s "$backup" "$cfg"; then
+            cp -p "$backup" "$cfg.new" && mv -f "$cfg.new" "$cfg"
+        fi
+        echo "ERROR: could not add them to $cfg (still missing in: $left). The file is as it was."
+        return 1
+    fi
+    echo "  Added them (backup of the file before the change: $backup)."
+    echo "  MediaMTX now checks a request that comes through Caddy as the real client. A viewer or sender"
+    echo "  who used https://YOUR-DOMAIN/hls/... or /webrtc/... with no user and password now needs one."
+    if ! systemctl is-active --quiet mediamtx; then
+        echo "  MediaMTX is not running now. It uses the new settings when it starts."
+        return 0
+    fi
+    echo "  Restarting MediaMTX to use them..."
+    systemctl restart mediamtx || true
+    # "restart worked" says nothing about a MediaMTX that exits one second later. Count it as running
+    # only after it was active for several checks in a row (the same rule as the install script).
+    while [ "$i" -lt "$limit" ]; do
+        if systemctl is-active --quiet mediamtx; then
+            ok=$((ok + 1))
+            if [ "$ok" -ge "$stable" ]; then
+                echo "  MediaMTX runs with the new settings."
+                return 0
+            fi
+        else
+            ok=0
+        fi
+        sleep "$step"
+        i=$((i + 1))
+    done
+    echo "ERROR: MediaMTX did not stay running with the new settings. Putting the file back..."
+    cp -p "$backup" "$cfg.new" && mv -f "$cfg.new" "$cfg"
+    if command -v restorecon > /dev/null 2>&1; then
+        restorecon "$cfg" > /dev/null 2>&1 || true
+    fi
+    systemctl restart mediamtx || true
+    echo "  $cfg is as it was, and MediaMTX was started again."
+    echo "  This MediaMTX may be too old to know these settings. Update MediaMTX first (run the MediaMTX"
+    echo "  install script again), then run this script again."
+    echo "  Log: journalctl -u mediamtx -n 50"
+    return 1
+}
+# <<< mtx_proxy_guard
+
 echo "=========================================="
 echo "Caddy Setup for MediaMTX"
 echo "=========================================="
@@ -321,6 +559,16 @@ fi
 if { ! command -v mediamtx &> /dev/null && [ ! -x /usr/local/bin/mediamtx ]; } || [ ! -f /usr/local/etc/mediamtx.yml ]; then
     echo "ERROR: MediaMTX is not installed!"
     echo "Please run the MediaMTX installation script first."
+    exit 1
+fi
+
+# Caddy sends /hls, /webrtc and /metrics to MediaMTX from this server. MediaMTX must check those
+# requests as the real client, not as localhost. A configuration from an older installer does not
+# have the settings for that, so look before anything is changed, add them, and stop if that is
+# not possible (ops #2873).
+if ! mtx_proxy_guard /usr/local/etc/mediamtx.yml; then
+    echo ""
+    echo "Stopped. Caddy was not set up and the Caddyfile was not changed."
     exit 1
 fi
 
