@@ -13978,6 +13978,21 @@ def with_localhost_any_grants(lines):
         lines, entry, 'Local console, test stream and ffmpeg (kept when the open any user was closed)')
 
 
+def with_hlsviewer_user(lines):
+    """`lines` (keepends) with a read-only `hlsviewer` user, as the Ubuntu install and the newer Rocky
+    install write it. Returns (lines, added). The console's Watch (HLS) button reads port 8888 from the
+    browser with this sign-in. A Rocky box installed before v2.1.8 has none: it read as the open `any`
+    user, so when that user is closed, Watch (HLS) needs this one. A file that has the user is returned
+    as it is (added False). (lines is None, False) when there is no list to add to."""
+    if any(re.match(r'^\s*-\s*user:\s*["\']?hlsviewer["\']?\s*(#.*)?$', ln.rstrip('\n')) for ln in lines):
+        return list(lines), False
+    alphabet = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'
+    password = ''.join(secrets.choice(alphabet) for _ in range(16))
+    entry = ['- user: hlsviewer', f'  pass: {password}', '  ips: []', '  permissions:', '  - action: read']
+    new_lines = with_auth_user_entry(lines, entry, 'HLS PLAYER (added when the open any user was closed)')
+    return new_lines, new_lines is not None
+
+
 def _any_yaml_problem(text):
     """None when `text` is a mediamtx.yml with an authInternalUsers list and no open `any` user,
     else one plain sentence."""
@@ -14012,6 +14027,9 @@ def close_open_any_user():
     note = f"{pad}# The open any user was removed on {datetime.now().strftime('%Y-%m-%d')}: it let anyone read and publish with no sign-in.\n"
     new_lines = lines[:start] + [note] + lines[end:]
     new_lines = with_localhost_any_grants(new_lines)
+    viewer_added = False
+    if new_lines is not None:
+        new_lines, viewer_added = with_hlsviewer_user(new_lines)
     if new_lines is None:
         return {'success': False, 'error': 'Could not find the authInternalUsers list in mediamtx.yml, so nothing was changed.'}, 500
     new_text = ''.join(new_lines)
@@ -14045,8 +14063,10 @@ def close_open_any_user():
         del metadata['any']
         save_group_metadata(metadata)
     clear_open_any_note()
-    return {'success': True, 'closed': True, 'enabled': False,
-            'message': 'Open access closed. MediaMTX was restarted. A backup of the old mediamtx.yml is in the Restore list.'}, 200
+    message = 'Open access closed. MediaMTX was restarted. A backup of the old mediamtx.yml is in the Restore list.'
+    if viewer_added:
+        message += ' A read-only "hlsviewer" sign-in was added for the console\'s Watch button.'
+    return {'success': True, 'closed': True, 'enabled': False, 'viewer_added': viewer_added, 'message': message}, 200
 
 
 @app.route('/api/public-access/notice')

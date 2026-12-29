@@ -338,6 +338,42 @@ class CloseIt(Base):
                 self.assertEqual(self.open_entries(), [])
                 self.assertTrue({'read', 'publish'} <= self.local_actions())
 
+    def test_close_adds_the_read_only_viewer_the_watch_button_needs(self):
+        # Found on the Rocky 9 box test (ops #2883): a box from v2.1.7 has no hlsviewer user. The Watch (HLS)
+        # button reads port 8888 from the browser with that sign-in, and it got a 401 once the open user went.
+        for indent in (False, True):
+            with self.subTest(indent=indent):
+                self.write_config(upstream_config(indent=indent))
+                self.assertNotIn('hlsviewer', [e.get('user') for e in self.entries()])
+                r, body = self.close()
+                self.assertTrue(body['success'], body)
+                self.assertTrue(body['viewer_added'], body)
+                self.assertIn('hlsviewer', body['message'])
+                viewers = [e for e in self.entries() if e.get('user') == 'hlsviewer']
+                self.assertEqual(len(viewers), 1, viewers)
+                v = viewers[0]
+                self.assertEqual(self.actions(v), {'read'})
+                self.assertFalse(v.get('ips'))
+                self.assertRegex(str(v.get('pass')), r'^[A-Za-z0-9]{16}$')
+                cred = self.mod.get_hlsviewer_credential()
+                self.assertEqual(cred['username'], 'hlsviewer')
+                self.assertEqual(cred['password'], str(v['pass']))
+
+    def test_close_leaves_an_existing_viewer_as_it_is(self):
+        self.write_config(HEAD + SAFE_USERS.rstrip('\n') + '\n' + OPEN_PUBLIC + UPSTREAM_TAIL)
+        before = [e for e in self.entries() if e.get('user') == 'hlsviewer']
+        r, body = self.close()
+        self.assertTrue(body['success'], body)
+        self.assertFalse(body['viewer_added'], body)
+        self.assertEqual([e for e in self.entries() if e.get('user') == 'hlsviewer'], before)
+        self.assertNotIn('hlsviewer', body['message'])
+
+    def test_a_viewer_is_not_added_when_nothing_was_open(self):
+        self.write_config(safe_config())
+        r, body = self.close()
+        self.assertTrue(body['success'])
+        self.assertNotIn('viewer_added', body)
+
     def test_close_restarts_mediamtx_once_and_the_notice_is_gone(self):
         self.close()
         self.assertEqual(self.restarts, [1])
