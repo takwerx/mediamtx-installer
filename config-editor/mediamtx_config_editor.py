@@ -2957,6 +2957,18 @@ HTML_TEMPLATE = '''
             {% endif %}
             
             {% if role == 'admin' %}
+            <!-- Open any user notice (ops #2883): shown on every tab while the no-sign-in user is open and nobody chose it -->
+            <div id="open-any-banner" role="alert" style="display: none; margin-bottom: 15px; padding: 14px 16px; border-radius: 6px; background: rgba(180,83,9,0.18); border: 2px solid #f59e0b; font-size: 14px; color: #fde68a;">
+                <strong>⚠️ Anyone can <span id="open-any-what">watch and publish streams</span> on this server with no user name and password.</strong><br>
+                <span style="color: #e5e7eb;">The MediaMTX default file has an open <code>any</code> user. If a person or a camera outside this box uses it on purpose, keep it open. If you did not choose it, close it.
+                Closing stops anyone from reading or publishing without a user name and password. The console, the test stream and your named users keep working.</span>
+                <div style="margin-top: 10px; display: flex; flex-wrap: wrap; gap: 8px;">
+                    <button type="button" class="btn btn-primary" id="open-any-close-btn" onclick="closeOpenAnyUser()">Close it</button>
+                    <button type="button" class="btn btn-secondary" id="open-any-keep-btn" onclick="keepOpenAnyUser()">Keep it open on purpose</button>
+                    <button type="button" class="btn btn-secondary" onclick="showTab('users', event)">Show me in the Users tab</button>
+                </div>
+            </div>
+
             <!-- Dashboard Tab -->
             <div id="dashboard" class="tab-content {% if tab == 'dashboard' %}active{% endif %}">
                 <h2 class="section-title">Server Health Dashboard</h2>
@@ -3108,7 +3120,7 @@ HTML_TEMPLATE = '''
                     <div style="display: flex; align-items: center; justify-content: space-between;">
                         <div>
                             <strong style="font-size: 16px;">⚠️ Public Access (All Streams)</strong>
-                            <p class="help-text" style="margin: 5px 0 0 0;">When enabled, ALL streams viewable without authentication</p>
+                            <p class="help-text" style="margin: 5px 0 0 0;">When on, anyone can watch AND publish ALL streams with no user name and password</p>
                         </div>
                         <label class="switch">
                             <input type="checkbox" id="public-access-toggle" onchange="togglePublicAccess()">
@@ -9299,6 +9311,7 @@ HTML_TEMPLATE = '''
                         }, 2000);
                     }
                     setTimeout(loadPublicAccessStatus, 2000);
+                    setTimeout(loadOpenAnyNotice, 2000);
                 } else {
                     mtxToast('error', 'Public access was not changed. ' + res.error);
                     loadPublicAccessStatus();
@@ -9306,6 +9319,55 @@ HTML_TEMPLATE = '''
             });
         }
         
+        // Open any user notice (ops #2883). Admin pages only: the viewer page has no banner and does not call this.
+        function loadOpenAnyNotice() {
+            fetch('/api/public-access/notice', {credentials: 'same-origin'})
+                .then(r => r.json())
+                .then(data => {
+                    const box = document.getElementById('open-any-banner');
+                    if (!box) return;
+                    if (!data || !data.show) { box.style.display = 'none'; return; }
+                    const what = document.getElementById('open-any-what');
+                    if (what) what.textContent = data.can_publish ? 'watch and publish streams' : 'watch streams';
+                    box.style.display = 'block';
+                })
+                .catch(function() {});
+        }
+
+        function closeOpenAnyUser() {
+            const ask = 'Close the open access?\\n\\n' +
+                'Stops: anyone reading or publishing with no user name and password. A player or camera that uses no sign-in will stop working.\\n' +
+                'Keeps working: this console, the test stream, and every named user.\\n\\n' +
+                'The console saves a backup of mediamtx.yml first, then restarts MediaMTX. If MediaMTX does not start, the old file comes back.';
+            if (!confirm(ask)) return;
+            const btn = document.getElementById('open-any-close-btn');
+            if (btn) btn.disabled = true;
+            const busy = mtxToast('info', 'Closing open access... Restarting MediaMTX...', 90000);
+            mtxSend('/api/public-access/close').then(res => {
+                mtxToastRemove(busy);
+                if (btn) btn.disabled = false;
+                if (res.ok) {
+                    mtxToast('success', (res.data && res.data.message) || 'Open access closed.');
+                } else {
+                    mtxToast('error', 'Open access was not closed. ' + res.error);
+                }
+                loadOpenAnyNotice();
+                loadPublicAccessStatus();
+                if (typeof loadMediaMTXUsers === 'function') { setTimeout(loadMediaMTXUsers, 1500); }
+            });
+        }
+
+        function keepOpenAnyUser() {
+            mtxSend('/api/public-access/keep').then(res => {
+                if (res.ok) {
+                    mtxToast('success', (res.data && res.data.message) || 'Noted.');
+                } else {
+                    mtxToast('error', 'Could not save your choice. ' + res.error);
+                }
+                loadOpenAnyNotice();
+            });
+        }
+
         // Test Stream Viewer Toggle
         function loadTestStreamViewerStatus() {
             fetch('/api/teststream-viewer/status')
@@ -9425,6 +9487,7 @@ HTML_TEMPLATE = '''
             // Stagger status checks to avoid overwhelming the backend
             // (admin tabs only: the viewer page has none of these controls)
             setTimeout(loadPublicAccessStatus, 100);
+            setTimeout(loadOpenAnyNotice, 200);
             setTimeout(loadTestStreamViewerStatus, 300);
             setTimeout(loadSRTPassphraseStatus, 500);
             setTimeout(loadProtocolStatuses, 700);
@@ -13767,15 +13830,24 @@ def toggle_public_access():
         if public_exists:
             start, end = block
             new_lines = lines[:start] + lines[end:]
+            new_text = '\n'.join(new_lines)
+            # Upstream's default file gives its local `any` entry api only; the console's Watch button and the
+            # test stream read and publish through the open entry. Keep them working (ops #2883). Files that
+            # already have those grants (Ubuntu, safe Rocky, infra-TAK) come back unchanged.
+            with_grants = with_localhost_any_grants(new_text.splitlines(True))
+            if with_grants is not None:
+                new_text = ''.join(with_grants)
+            backup_config_file('turning public access off')
             with open(CONFIG_FILE, 'w') as f:
-                f.write('\n'.join(new_lines))
-            
+                f.write(new_text)
+
             # Remove from group metadata
             group_metadata = load_group_metadata()
             if 'any' in group_metadata:
                 del group_metadata['any']
                 save_group_metadata(group_metadata)
-            
+            clear_open_any_note()
+
             restart_warning = mtx_restart_warning()
             return jsonify(with_warning({'success': True, 'enabled': False, 'message': 'Public access disabled'}, restart_warning))
             
@@ -13799,6 +13871,213 @@ def toggle_public_access():
         import traceback
         traceback.print_exc()
         return jsonify({'success': False, 'error': str(e)}), 500
+
+
+# --- The open `any` user from upstream's default mediamtx.yml (ops #2883) --------------------------------
+# A Rocky 9 box that installed with v2.1.7 or older keeps upstream's `any` user: no user name, no password,
+# every address, read and publish. A re-run keeps that file (ops #1315). The console says so on every admin
+# tab and gives two buttons: close it, or keep it open on purpose. Nothing here runs by itself: not at an
+# update, not at start. Only an admin who presses a button changes a user.
+OPEN_ANY_NOTE_FILE = '/opt/mediamtx-webeditor/open_any_user_note.json'
+LOCAL_ANY_GRANTS = ('read', 'publish', 'playback')
+LOOPBACK_IPS = ('127.0.0.1', '::1')
+
+
+def load_open_any_note():
+    try:
+        with open(OPEN_ANY_NOTE_FILE, 'r') as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_open_any_note(username):
+    os.makedirs(os.path.dirname(OPEN_ANY_NOTE_FILE), exist_ok=True)
+    with open(OPEN_ANY_NOTE_FILE, 'w') as f:
+        json.dump({'kept': True, 'by': username or '', 'at': datetime.now().isoformat(timespec='seconds')}, f, indent=2)
+    os.chmod(OPEN_ANY_NOTE_FILE, 0o600)
+
+
+def clear_open_any_note():
+    try:
+        os.remove(OPEN_ANY_NOTE_FILE)
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        print(f'WARNING: could not remove {OPEN_ANY_NOTE_FILE}: {e}', flush=True)
+
+
+def _entry_grants(entry_lines, action):
+    return any(re.match(r'\s*(-\s+)?action:\s*' + action + r'\b', ln) for ln in entry_lines)
+
+
+def open_any_user_notice():
+    """What the admin banner needs: is a no-sign-in `any` user open, what can it do, and did an admin
+    already choose it (the Public Access switch marks it PUBLIC; "Keep it open" writes a note).
+    `show` is true only when the user is open and nobody chose it."""
+    out = {'show': False, 'open': False, 'can_read': False, 'can_publish': False, 'chosen': False}
+    try:
+        with open(CONFIG_FILE, 'r') as f:
+            lines = f.read().split('\n')
+        block = find_public_any_block(lines)
+    except Exception as e:
+        print(f'WARNING: open any user check failed: {e}', flush=True)
+        return out
+    if not block:
+        return out
+    entry = lines[block[0]:block[1]]
+    out['open'] = True
+    out['can_read'] = _entry_grants(entry, 'read')
+    out['can_publish'] = _entry_grants(entry, 'publish')
+    out['chosen'] = bool(load_group_metadata().get('any') == 'PUBLIC' or load_open_any_note().get('kept'))
+    out['show'] = not out['chosen']
+    return out
+
+
+def with_localhost_any_grants(lines):
+    """`lines` (keepends) with the local-only `any` user able to read, publish and play back.
+
+    Upstream's default file gives its 127.0.0.1 `any` entry api, metrics and pprof only. The console's
+    Watch button, the test stream and the box's own ffmpeg read and publish as `any` from 127.0.0.1, and
+    until now the open entry carried that for them. Take the open entry away and they stop. So add one
+    loopback-only entry for the grants that no loopback entry holds yet. A file that has them already
+    (the Ubuntu template, the safe Rocky list) is returned as it is. None when there is no list to add to."""
+    section = find_auth_users_section(lines)
+    if not section:
+        return None
+    key, n, _ = section
+    have = set()
+    i = key + 1
+    while i < n:
+        line = lines[i].rstrip('\n')
+        if not line.lstrip().startswith('- user:'):
+            i += 1
+            continue
+        indent = len(line) - len(line.lstrip())
+        j = i + 1
+        while j < n:
+            nxt = lines[j].rstrip('\n')
+            if nxt.strip() and len(nxt) - len(nxt.lstrip()) <= indent and not nxt.strip().startswith('#'):
+                break
+            j += 1
+        entry = lines[i:j]
+        ips_line = next((ln for ln in entry if ln.strip().startswith('ips:')), '')
+        ips = re.findall(r"[0-9a-fA-F:.]+", ips_line.split(':', 1)[1]) if ips_line else []
+        scoped = any(ln.strip().startswith('path:') and ln.split(':', 1)[1].strip() for ln in entry)
+        if (line.split(':', 1)[1].strip() == 'any' and ips and all(x in LOOPBACK_IPS for x in ips)
+                and not scoped):
+            have |= {a for a in LOCAL_ANY_GRANTS if _entry_grants(entry, a)}
+        i = j
+    missing = [a for a in LOCAL_ANY_GRANTS if a not in have]
+    if not missing:
+        return list(lines)
+    entry = ['- user: any', "  pass: ''", "  ips: ['127.0.0.1', '::1']", '  permissions:']
+    entry += [f'  - action: {a}' for a in missing]
+    return with_auth_user_entry(
+        lines, entry, 'Local console, test stream and ffmpeg (kept when the open any user was closed)')
+
+
+def _any_yaml_problem(text):
+    """None when `text` is a mediamtx.yml with an authInternalUsers list and no open `any` user,
+    else one plain sentence."""
+    try:
+        data = YAML(typ='safe').load(text)
+    except Exception as e:
+        return 'the new file is not valid YAML (' + plain_reason(e) + ')'
+    users = data.get('authInternalUsers') if isinstance(data, dict) else None
+    if not isinstance(users, list) or not users:
+        return 'the new file has no user list'
+    if find_public_any_block(text.splitlines(True)) is not None:
+        return 'the open user is still in the new file'
+    return None
+
+
+def close_open_any_user():
+    """Close the open `any` user. Returns (payload, http_status).
+
+    Order: build the new file in memory and check it; save a backup; write the file; restart MediaMTX and
+    wait for it to stay up; only then clear the PUBLIC mark and the keep note. When any step fails, the old
+    file goes back and MediaMTX restarts on it, so a failed close never leaves the box without its streams."""
+    with open(CONFIG_FILE, 'r') as f:
+        original = f.read()
+    lines = original.splitlines(True)
+    block = find_public_any_block(lines)
+    if not block:
+        clear_open_any_note()
+        return {'success': True, 'closed': False, 'message': 'No open any user was found. Nothing was changed.'}, 200
+    start, end = block
+    first = next((ln for ln in lines[start:end] if ln.lstrip().startswith('- user:')), lines[start])
+    pad = first[:len(first) - len(first.lstrip())]
+    note = f"{pad}# The open any user was removed on {datetime.now().strftime('%Y-%m-%d')}: it let anyone read and publish with no sign-in.\n"
+    new_lines = lines[:start] + [note] + lines[end:]
+    new_lines = with_localhost_any_grants(new_lines)
+    if new_lines is None:
+        return {'success': False, 'error': 'Could not find the authInternalUsers list in mediamtx.yml, so nothing was changed.'}, 500
+    new_text = ''.join(new_lines)
+    problem = _any_yaml_problem(new_text)
+    if problem:
+        return {'success': False, 'error': f'Nothing was changed, because {problem}.'}, 500
+    backup = backup_config_file('closing the open any user')
+    if not backup:
+        return {'success': False, 'error': 'Could not save a backup of mediamtx.yml, so nothing was changed.'}, 500
+    write_config_text_atomic(new_text)
+    reason = ''
+    try:
+        mtx_restart_checked()
+        up, state = mtx_wait_active(timeout=20, settle=2.0)
+        if not up:
+            reason = f'the service state was "{state}"'
+    except Exception as e:
+        up, reason = False, plain_reason(e)
+    if not up:
+        write_config_text_atomic(original)
+        try:
+            mtx_restart_checked()
+        except Exception as e:
+            print(f'WARNING: MediaMTX did not restart on the old file after a failed close: {e}', flush=True)
+        return {'success': False,
+                'error': (f'MediaMTX did not start with the closed list ({reason}). The old mediamtx.yml is back, '
+                          f'so the access is still open. A copy of the old file is in the Restore list. '
+                          f'Open Service Control and Live Logs to see why.')}, 500
+    metadata = load_group_metadata()
+    if 'any' in metadata:
+        del metadata['any']
+        save_group_metadata(metadata)
+    clear_open_any_note()
+    return {'success': True, 'closed': True, 'enabled': False,
+            'message': 'Open access closed. MediaMTX was restarted. A backup of the old mediamtx.yml is in the Restore list.'}, 200
+
+
+@app.route('/api/public-access/notice')
+@admin_api_required
+def get_open_any_notice():
+    """Read-only: the banner asks this on every admin page."""
+    return jsonify(open_any_user_notice())
+
+
+@app.route('/api/public-access/keep', methods=['POST'])
+@admin_api_required
+def keep_open_any_user():
+    """The admin says the open user is on purpose (outside players, cameras). Saves a note. Changes no user."""
+    try:
+        save_open_any_note(session.get('username'))
+        return jsonify({'success': True, 'message': 'Noted. The open access stays and the warning is hidden. The Public Access switch in the Users tab still shows it.'})
+    except Exception as e:
+        print(f'ERROR in keep_open_any_user: {e}', flush=True)
+        return jsonify({'success': False, 'error': str(e)}), 500
+
+
+@app.route('/api/public-access/close', methods=['POST'])
+@admin_api_required
+def close_open_any_user_route():
+    try:
+        payload, status = close_open_any_user()
+        return jsonify(payload), status
+    except Exception as e:
+        print(f'ERROR in close_open_any_user: {e}', flush=True)
+        return jsonify({'success': False, 'error': 'Could not close the open access: ' + plain_reason(e)}), 500
+
 
 @app.route('/api/teststream-viewer/status')
 @admin_api_required
