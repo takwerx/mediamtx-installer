@@ -20085,6 +20085,67 @@ def add_trusted_proxies(text, knows_key=None):
     return ''.join(lines), added, note
 
 
+# ops #2916: the console's Active Streams list reads the MediaMTX API on this server. Upstream's file,
+# which Rocky installer v2.1.7 and older kept, has `api: false` and an API address that is open to all
+# addresses. Nothing listens, so Active Streams says "connection refused". A new install has the API
+# on and on this server only. Update Now replaces only this editor file, so the editor does the same
+# at start, but only in that exact state: API off and address open. An operator who set a local address
+# or turned the API on is not touched. The port is the one the file already has (no port is written
+# here: infra-TAK edits this file by exact text, ops #1501).
+_API_KEY_LINE = re.compile(r'''^(["']?)(api|apiAddress)["']?[ \t]*:(.*)$''')
+_API_OPEN_ADDRESS = re.compile(r'^(?::|0\.0\.0\.0:|\[::\]:)(\d{1,5})$')
+_YAML_VALUE_COMMENT = re.compile(r'^(.*?)(?:(?<![^ \t])(#.*))?$')
+
+
+def enable_local_api(text):
+    """mediamtx.yml text with the MediaMTX API on and on this server only, when it is off and its
+    address is open to all addresses. Returns (text, address, note).
+
+    address: the new `127.0.0.1:PORT` (PORT is the port the file had), or None when nothing changed.
+    note: a line for the log when the API is off but the file is in a form this does not read
+    (a quoted name, a name two times, no address), else None. Not changed: API on, an address on
+    this server or on one named interface, no `api` line."""
+    lines = text.splitlines(keepends=True)
+    found = {'api': [], 'apiAddress': []}
+    for i, line in enumerate(lines):
+        m = _API_KEY_LINE.match(line.rstrip('\r\n'))
+        if m:
+            found[m.group(2)].append((i, m))
+
+    def only(key):
+        hits = found[key]
+        return hits[0] if len(hits) == 1 and not hits[0][1].group(1) else None
+
+    def split(m):
+        value, comment = _YAML_VALUE_COMMENT.match(m.group(3)).groups()
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in '"\'':
+            value = value[1:-1]
+        return value, comment or ''
+
+    api = only('api')
+    if api is None:
+        return text, None, None
+    if split(api[1])[0].lower() not in ('no', 'false'):
+        return text, None, None                          # the API is on (or a value we do not know)
+    addr = only('apiAddress')
+    if addr is None:
+        return text, None, ('not changed: the API is off and apiAddress is missing or written in a form the editor '
+                            'does not change. Set `api: true` and `apiAddress: 127.0.0.1:PORT` (the port your '
+                            'file has), then restart MediaMTX (ops #2916)')
+    value, addr_comment = split(addr[1])
+    m = _API_OPEN_ADDRESS.match(value)
+    if not m or not 1 <= int(m.group(1)) <= 65535:
+        return text, None, None                          # already on this server or one interface: the operator's choice
+    api_comment = split(api[1])[1]
+    new_address = '127.0.0.1:' + m.group(1)
+    for (i, _), key, new_value, comment in ((api, 'api', 'true', api_comment),
+                                            (addr, 'apiAddress', new_address, addr_comment)):
+        end = lines[i][len(lines[i].rstrip('\r\n')):]
+        lines[i] = '%s: %s%s%s' % (key, new_value, ('  ' + comment) if comment else '', end)
+    return ''.join(lines), new_address, None
+
+
 def patch_startup_config(config_file=None, version=None, knows_key=None):
     """The start-up text patches above in ONE write of mediamtx.yml (ops #2635).
 
@@ -20099,6 +20160,9 @@ def patch_startup_config(config_file=None, version=None, knows_key=None):
     new_text, proxies, proxy_note = add_trusted_proxies(new_text, knows_key)
     if proxy_note:
         print(f"WARNING: trusted proxy settings in mediamtx.yml {proxy_note}", flush=True)
+    new_text, api_address, api_note = enable_local_api(new_text)
+    if api_note:
+        print(f"WARNING: the MediaMTX API setting in mediamtx.yml {api_note}", flush=True)
     if new_text == text:
         return
     backup_config_file('the start-up auto-patches')
@@ -20112,6 +20176,10 @@ def patch_startup_config(config_file=None, version=None, knows_key=None):
               "install has. A request through a reverse proxy on this server (Caddy) is now checked as the real "
               "client, not as localhost; a viewer or sender with no user and password there now needs one "
               "(ops #2873)" % ', '.join(proxies), flush=True)
+    if api_address:
+        print("✓ Turned on the MediaMTX API for this server only (api: true, apiAddress: %s), the same as a new "
+              "install has. The console's Active Streams list needs it. Only programs on this server can reach it "
+              "(ops #2916)" % api_address, flush=True)
 
 
 if __name__ == '__main__':
