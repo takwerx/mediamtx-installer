@@ -491,6 +491,38 @@ anyone_can_publish() {
     ' "$1"
 }
 
+# Prints the actions (read, publish, playback) that a `user: any` entry gives to everyone: no password,
+# no IP limit, no path limit. Prints nothing when no entry does. Never fails, so `set -e` is safe (ops #2883).
+open_any_actions() {
+    awk '
+        function flush() {
+            if (is_any && open_ips && perm != "" && !scoped && !(perm in seen)) { seen[perm] = 1; list = (list == "" ? perm : list ", " perm) }
+            perm = ""; scoped = 0
+        }
+        /^authInternalUsers:/ { in_users = 1; next }
+        in_users && /^[^[:space:]#-]/ { flush(); in_users = 0 }
+        !in_users { next }
+        /^[[:space:]]*- user:/ { flush(); u = $3; gsub(/["\047]/, "", u); is_any = (u == "any"); open_ips = 1; ips_block = 0; next }
+        /^[[:space:]]*- action:/ {
+            flush(); ips_block = 0; a = $3; gsub(/["\047]/, "", a)
+            if (a == "publish" || a == "read" || a == "playback") perm = a
+            next
+        }
+        /^[[:space:]]*ips:/ {
+            open_ips = ($0 ~ /ips:[[:space:]]*(\[[[:space:]]*\])?[[:space:]]*$/)
+            ips_block = ($0 ~ /ips:[[:space:]]*$/)
+            next
+        }
+        ips_block && /^[[:space:]]*-[[:space:]]+[^[:space:]]/ { open_ips = 0; next }
+        /^[[:space:]]*permissions:/ { ips_block = 0; next }
+        /^[[:space:]]*path:/ {
+            p = $0; sub(/^[[:space:]]*path:[[:space:]]*/, "", p); gsub(/["\047[:space:]]/, "", p)
+            if (p != "") scoped = 1
+        }
+        END { if (in_users) flush(); if (list != "") print list; exit 0 }
+    ' "$1"
+}
+
 if [ "$KEEP_CONFIG" = "1" ]; then
     echo "Skipped: existing configuration keeps its users and passwords"
     # The trusted-proxy lists are written further down, on a new configuration only. A file that
@@ -516,13 +548,20 @@ if [ "$KEEP_CONFIG" = "1" ]; then
         echo "         server as localhost."
         echo ""
     fi
-    if anyone_can_publish "$CONFIG_FILE"; then
+    OPEN_ANY_ACTIONS=$(open_any_actions "$CONFIG_FILE")
+    if [ -n "$OPEN_ANY_ACTIONS" ]; then
         echo ""
-        echo "WARNING: this configuration lets ANYONE publish streams without a password"
-        echo "         (a 'user: any' entry with publish rights and no IP limit)."
-        echo "         Remove publish from that entry in $CONFIG_FILE (or in the web"
-        echo "         editor's Users tab) and add a named user instead, then:"
-        echo "         systemctl restart mediamtx"
+        echo "WARNING: this configuration lets ANYONE use this server without a password"
+        echo "         (a 'user: any' entry with $OPEN_ANY_ACTIONS rights, no IP limit, no path limit)."
+        echo "         This installer does NOT change it, because some servers are open on purpose."
+        echo "         Old versions of this installer did not save the user name and password you"
+        echo "         typed, so there may be no named user yet."
+        echo "         To close it, do ONE of these:"
+        echo "           - In the web console, press 'Close it' in the red banner at the top."
+        echo "             The console keeps a backup of $CONFIG_FILE first."
+        echo "           - By hand: remove that 'user: any' entry from $CONFIG_FILE,"
+        echo "             add a named user with a password, then: systemctl restart mediamtx"
+        echo "         If it must stay open, you can ignore this warning."
         echo "         To start over with this installer's secure default, move"
         echo "         $CONFIG_FILE away and re-run this script."
         echo ""
@@ -855,6 +894,11 @@ echo "  - 8000/udp  (RTP)"
 echo "  - 8001/udp  (RTCP)"
 echo "  - 8890/udp  (SRT)"
 echo ""
+if [ -n "${OPEN_ANY_ACTIONS:-}" ]; then
+    echo "WARNING: anyone can still use this server without a password ($OPEN_ANY_ACTIONS)."
+    echo "         Nothing was changed. See the warning above for how to close it."
+    echo ""
+fi
 echo "Next Steps:"
 echo "  1. Run the Caddy setup script for HTTPS/domain support"
 echo "  2. Edit /usr/local/etc/mediamtx.yml for advanced configuration"

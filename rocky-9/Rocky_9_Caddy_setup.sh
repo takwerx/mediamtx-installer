@@ -744,6 +744,56 @@ if [ "$OLD_API_PROXY" = 1 ]; then
     echo "  - To go back to the old Caddyfile: cp ${CADDYFILE_BACKUP:-<the backup named above>} /etc/caddy/Caddyfile && systemctl reload caddy"
 fi
 
+# Prints the actions (read, publish, playback) that a `user: any` entry gives to everyone: no password,
+# no IP limit, no path limit. Prints nothing when no entry does. Never fails, so `set -e` is safe (ops #2883; same text as in Rocky_9_MediaMTX_install.sh).
+open_any_actions() {
+    awk '
+        function flush() {
+            if (is_any && open_ips && perm != "" && !scoped && !(perm in seen)) { seen[perm] = 1; list = (list == "" ? perm : list ", " perm) }
+            perm = ""; scoped = 0
+        }
+        /^authInternalUsers:/ { in_users = 1; next }
+        in_users && /^[^[:space:]#-]/ { flush(); in_users = 0 }
+        !in_users { next }
+        /^[[:space:]]*- user:/ { flush(); u = $3; gsub(/["\047]/, "", u); is_any = (u == "any"); open_ips = 1; ips_block = 0; next }
+        /^[[:space:]]*- action:/ {
+            flush(); ips_block = 0; a = $3; gsub(/["\047]/, "", a)
+            if (a == "publish" || a == "read" || a == "playback") perm = a
+            next
+        }
+        /^[[:space:]]*ips:/ {
+            open_ips = ($0 ~ /ips:[[:space:]]*(\[[[:space:]]*\])?[[:space:]]*$/)
+            ips_block = ($0 ~ /ips:[[:space:]]*$/)
+            next
+        }
+        ips_block && /^[[:space:]]*-[[:space:]]+[^[:space:]]/ { open_ips = 0; next }
+        /^[[:space:]]*permissions:/ { ips_block = 0; next }
+        /^[[:space:]]*path:/ {
+            p = $0; sub(/^[[:space:]]*path:[[:space:]]*/, "", p); gsub(/["\047[:space:]]/, "", p)
+            if (p != "") scoped = 1
+        }
+        END { if (in_users) flush(); if (list != "") print list; exit 0 }
+    ' "$1"
+}
+
+# A name now reaches this server from the internet. Say so if the MediaMTX config lets anyone in with no
+# password. Warning only: this script never changes a user (ops #2883).
+OPEN_ANY_ACTIONS=""
+if [ -f /usr/local/etc/mediamtx.yml ]; then
+    OPEN_ANY_ACTIONS=$(open_any_actions /usr/local/etc/mediamtx.yml || true)
+fi
+if [ -n "$OPEN_ANY_ACTIONS" ]; then
+    echo ""
+    echo "WARNING: anyone can use this server without a password ($OPEN_ANY_ACTIONS)."
+    echo "         A 'user: any' entry in /usr/local/etc/mediamtx.yml has no IP limit and no path limit."
+    echo "         This script did NOT change it, because some servers are open on purpose."
+    echo "         Old versions of the MediaMTX installer did not save the user name and password you typed."
+    echo "         To close it: in the web console press 'Close it' in the red banner at the top"
+    echo "         (the console keeps a backup first), or remove that entry by hand, add a named user,"
+    echo "         then: systemctl restart mediamtx"
+    echo "         If it must stay open, you can ignore this warning."
+fi
+
 echo ""
 echo "=========================================="
 echo "Installation Complete!"
