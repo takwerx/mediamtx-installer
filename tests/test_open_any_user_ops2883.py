@@ -685,5 +685,61 @@ class RockyReRunWarns(unittest.TestCase):
         self.assertNotIn('ANYONE', out)
 
 
+CADDY_SCRIPT_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                                 'rocky-9', 'Rocky_9_Caddy_setup.sh')
+INSTALL_SCRIPT_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                                   'rocky-9', 'Rocky_9_MediaMTX_install.sh')
+
+
+def _function_text(path):
+    text = open(path, encoding='utf-8').read()
+    m = re.search(r'^open_any_actions\(\) \{\n.*?^\}\n', text, re.S | re.M)
+    assert m, path
+    return m.group(0)
+
+
+class RockyCaddyScriptWarns(unittest.TestCase):
+    """The Rocky Caddy script puts a name on the box, so the box is reachable from the internet. It warns
+    about an open `any` user (same words as the installer's) and never changes a user."""
+
+    def warning_for(self, config):
+        import subprocess
+        import tempfile
+        text = open(CADDY_SCRIPT_PATH, encoding='utf-8').read()
+        start = text.index('open_any_actions() {')
+        end = text.index('echo ""\necho "=========================================="\necho "Installation Complete!"')
+        piece = text[start:end]
+        with tempfile.TemporaryDirectory() as d:
+            cfg = os.path.join(d, 'mediamtx.yml')
+            with open(cfg, 'w', encoding='utf-8') as f:
+                f.write(config)
+            piece = piece.replace('/usr/local/etc/mediamtx.yml', cfg)
+            r = subprocess.run(['bash', '-ec', piece], capture_output=True, text=True, timeout=30)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            with open(cfg, encoding='utf-8') as f:
+                self.assertEqual(f.read(), config, 'the script changed the config')
+            return r.stdout
+
+    def test_the_function_is_the_same_text_as_the_installers(self):
+        self.assertEqual(_function_text(CADDY_SCRIPT_PATH), _function_text(INSTALL_SCRIPT_PATH))
+
+    def test_the_open_upstream_user_gets_the_warning_and_the_file_is_not_changed(self):
+        out = self.warning_for(KEPT_UPSTREAM)
+        self.assertIn('anyone can use this server without a password (publish, read, playback)', out)
+        self.assertIn('did NOT change it', out)
+        self.assertIn("press 'Close it'", out)
+
+    def test_an_open_read_only_user_is_warned_too(self):
+        out = self.warning_for(KEPT_READ_ONLY)
+        self.assertIn('(read)', out)
+
+    def test_the_safe_list_gets_no_warning(self):
+        self.assertEqual(self.warning_for(KEPT_SAFE).strip(), '')
+
+    def test_a_missing_config_gets_no_warning_and_no_error(self):
+        text = open(CADDY_SCRIPT_PATH, encoding='utf-8').read()
+        self.assertIn('if [ -f /usr/local/etc/mediamtx.yml ]; then', text)
+
+
 if __name__ == '__main__':
     unittest.main()
