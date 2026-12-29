@@ -144,7 +144,8 @@ class RerunMixin:
         self.assertIn('moq: yes', cfg)
         self.assertNotIn('moq: no', cfg)
         self.assertIn('MoQ is on in this configuration', self.out(r), 'the script says it left MoQ on')
-        self.assertNotIn('Added', self.out(r))
+        # Only the MoQ line: a kept file may get other missing settings added (ops #2873).
+        self.assertNotIn("Added 'moq", self.out(r))
 
     def test_a_fresh_install_has_moq_off_and_leaves_no_temporary_files(self):
         self.release(fake_mediamtx('9.9.9'))
