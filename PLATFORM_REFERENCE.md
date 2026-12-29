@@ -41,6 +41,7 @@ Where a doc and what we saw disagree, both are kept.
 ### 1.3 HLS session tracking, v1.18.0 and later
 - First manifest request gets a `302` to `?cookieCheck=1` with a cookie. Without the cookie MediaMTX falls back to putting
   `?session=<uuid>` in variant manifest URLs. v1.17.x does not do this.
+- ✅ verified 2026-12-28 (ops #2873) on a throwaway Rocky 9.9 box, MediaMTX v1.23.0: a first playlist request with no cookie gets the `302` to `?cookieCheck=1` also when it has no login and the path needs one. The `401` comes on the request after the redirect. A check for "needs a login" must follow the redirect and judge the last answer, not the first.
 - Behind Caddy `handle_path /hls-proxy/*` the redirect `Location` lacks the `/hls-proxy` prefix and 404s. Fix is
   `header_down Location ^ /hls-proxy` in the `reverse_proxy` block; `handle_response` does not work there.
 - MediaMTX has no base path, so a proxy that keeps a prefix (`/hls/cam1/`) asks for a stream called `hls/cam1`
@@ -147,6 +148,11 @@ Re-running an installer is how people update MediaMTX: the script fetches `relea
 - What we do: both installers write `127.0.0.1` and `::1` into the six lists of a new config. On Rocky 9 a config that is kept gets them when they are missing, and the Rocky Caddy setup checks them before it changes Caddy (shared block `mtx_trusted_proxies`; tests in `tests/test_rocky_kept_config_proxies_ops2873.py`). Entries an operator added stay. A list written over several lines in brackets is not changed; the scripts say so.
 - The web editor talks to MediaMTX on `127.0.0.1` directly and sends no `X-Forwarded-For`, so MediaMTX still sees it as loopback.
 - ⚠️ MediaMTX has no "check this config" command. The only proof that it accepts a changed file is that the service stays up after a restart; the scripts restore the backup when it does not.
+- ✅ verified 2026-12-28 on a throwaway Rocky 9.9 box (SELinux Enforcing, MediaMTX v1.23.0, Caddy in front with our Rocky block, requests sent to the box's LAN address, not from a second machine): the two source-checked lines above hold on v1.23.0 for an HLS read, a WebRTC publish (WHIP) and a WebRTC read (WHEP). With `127.0.0.1` and `::1` in `hlsTrustedProxies` and `webrtcTrustedProxies`, a request through Caddy with no login gets `401` (HLS after the `302` of 1.3), and a request with a user's login works (HLS `200` with a playlist, WHIP `201`). RTSP on the box itself is not changed by the lists.
+- ✅ verified 2026-12-28 on the same box: a config made by the v2.1.7 Rocky installer (MediaMTX v1.21.2, every list `[]`) gets only the six list lines changed by a re-run of the installer: same owner and mode, a backup in `mediamtx_backups/`, MediaMTX stays up, and a second run changes nothing. The Caddy setup alone does the same and restarts MediaMTX one time. With one list written over several lines, the Caddy setup exits 1 and changes nothing; the installer warns, names the setting and adds the other lists. A config made by the branch installer stays byte for byte the same.
+- ✅ verified 2026-12-28 on the same box, signed in to the web editor through Caddy: Active Streams, Watch (WebRTC), a share link (page, HLS and WebRTC, with no login) and the recordings list give the same answers before and after the lists are added. So the line above about the editor holds on v1.23.0.
+- ⚠️ The lists do not change `authInternalUsers`. A kept config that still has upstream's `any` user with no `ips` limit behaves as before; the installer prints its ANYONE warning for it (see 1.7).
+- ✅ verified 2026-12-28 on the same box: the upstream `mediamtx.yml` of v1.21.2 (what the v2.1.7 installer leaves) has `api: false`, `apiAddress: :9997`, and writes the `authInternalUsers` items with a 2-space indent under the key (`  - user: any`), not at column 0. A test or script that edits that list must accept both. With `api: false` the editor's Active Streams is empty (the editor cannot reach port 9997); the installer prints a note for it on a kept config and does not turn the API on.
 
 ---
 
@@ -255,6 +261,7 @@ Official docs: https://docs.redhat.com/en/documentation/red_hat_enterprise_linux
 
 - What we do: after we put a binary or the config in place, we run `restorecon` on it (the installer scripts, and `mtx_selinux_relabel` in the editor's Upgrade and Rollback; tests in `tests/test_rollback_and_selinux.py`, ops #646). A binary moved in from a temp folder keeps the temp folder's label, and systemd then cannot run it.
 - ✅ verified 2026-11-26 (ops #1315) on Rocky 9.9 with SELinux Enforcing: the Rocky installers of v1.0.0, v2.0.0, v2.0.9 and v2.1.0 leave a service that never starts (`status=203/EXEC`); a re-run of the fixed installer repairs it, with 0 AVC denials after the re-run.
+- ✅ verified 2026-12-28 (ops #2873) on Rocky 9.9 with SELinux Enforcing: the v2.1.7 Rocky installer (MediaMTX v1.21.2) does the same: the binary and the config keep the `user_tmp_t` label and the service does not start (`status=203/EXEC`). `restorecon` on both, or a re-run of the current installer, repairs it.
 - ✅ verified 2026-11-16 (ops #818) on Rocky 9.9 with SELinux Enforcing: the editor's Upgrade, Rollback and Upgrade again keep the `bin_t` label on the MediaMTX binary and log no AVC denial. ✅ verified 2026-12-01 (ops #1601): the Update, Rollback and forward again drill on Rocky 9.9 with SELinux Enforcing logged 0 AVC denials.
 - ⚠️ Not covered anywhere in this file: SELinux booleans or custom policy. We set none. If a customer box needs one, that is a new contract and gets a new line here.
 
@@ -266,7 +273,7 @@ Official docs: https://docs.redhat.com/en/documentation/red_hat_enterprise_linux
 
 ## 10. Open items (not contracts yet)
 - Link GStreamer's `rtpklvpay` and `rtspclientsink` docs and prove KLV-over-RTSP on a box.
-- Prove the cookieCheck behaviour (1.3) against a current MediaMTX on a box and record the version.
+- Prove the cookieCheck behaviour (1.3) against a current MediaMTX on a box and record the version. Partly done 2026-12-28: the `302` is proven on v1.23.0 (1.3); the `?session=<uuid>` fall-back is not.
 - Decide whether to move the editor to the new publisher-kind API names (1.2) before upstream drops the aliases.
 - Read the Red Hat SELinux docs (8) and the `Restart=` entry in the systemd man page (6) from another source, and replace the ⚠️ lines with 📖 ones.
 - Decide whether the Ubuntu and Rocky firewall lists (7) should match, and prove on a box which ports each protocol needs.
