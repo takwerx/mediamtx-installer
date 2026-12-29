@@ -53,6 +53,11 @@ authInternalUsers:
   ips: []
   permissions:
   - action: publish
+- user: hlsviewer
+  pass: ViewerPass1234567
+  ips: []
+  permissions:
+  - action: read
 hls: yes
 hlsAddress: :8888
 hlsTrustedProxies: []
@@ -73,6 +78,11 @@ authInternalUsers:
   ips: ['127.0.0.1', '::1']
   permissions:
   - action: publish
+  - action: read
+- user: hlsviewer
+  pass: ViewerPass1234567
+  ips: []
+  permissions:
   - action: read
 pathDefaults:
   rtspDemuxMpegts: true
