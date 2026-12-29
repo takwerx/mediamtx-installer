@@ -284,6 +284,167 @@ mtx_moq_is_on() {
 }
 # <<< mtx_moq
 
+# >>> mtx_trusted_proxies
+# Requests that come through a reverse proxy on this server (Caddy) reach MediaMTX from localhost.
+# MediaMTX checks them as the real client only when the proxy's address is in its trusted-proxy
+# lists. A new install gets these lists in Step 6. A configuration that is kept may be older than
+# that, so these functions look at the six lists (hls, webrtc, api, metrics, pprof, playback) and
+# add 127.0.0.1 and ::1 where they are missing. Nothing else in the file is changed, and entries
+# the operator put in a list stay (ops #2873).
+#
+# mtx_trusted_proxies_scan MODE FILE
+#   missing     prints the lists that do not hold both addresses, one per line
+#   unset       the same, but only the lists that are in the file
+#   unreadable  prints the lists written in a form these functions do not change (a list in
+#               brackets over several lines, a quoted key, a key that is there twice, a plain value)
+#   fix         prints the file with the addresses added
+mtx_trusted_proxies_scan() {
+    awk -v mode="$1" '
+        function trim(s) { gsub(/^[ \t\r]+|[ \t\r]+$/, "", s); return s }
+        function note(item) {
+            item = trim(item)
+            if (item == "") return
+            if (quote == "" && item ~ /^["\047]/) quote = substr(item, 1, 1)
+            gsub(/^["\047]|["\047]$/, "", item)
+            if (item == "127.0.0.1" || item == "127.0.0.1/32" || item == "127.0.0.0/8") has4 = 1
+            if (item == "::1" || item == "::1/128") has6 = 1
+        }
+        function out(s) { if (mode == "fix") print s }
+        function keyof(s,   k) {
+            if (!match(s, /^["\047]?[A-Za-z]+TrustedProxies["\047]?[ \t]*:/)) return ""
+            klen = RLENGTH
+            k = substr(s, 1, klen)
+            gsub(/["\047 \t:]/, "", k)
+            return k
+        }
+        BEGIN {
+            n = split("hls webrtc api metrics pprof playback", names, " ")
+            for (i = 1; i <= n; i++) want[names[i] "TrustedProxies"] = 1
+        }
+        { line[NR] = $0 }
+        END {
+            # A key that is in the file two times is not changed in any of its places.
+            for (i = 1; i <= NR; i++) {
+                key = keyof(line[i])
+                if (key != "") times[key]++
+            }
+            i = 1
+            while (i <= NR) {
+                l = line[i]
+                key = keyof(l)
+                if (key == "" || !(key in want)) { out(l); i++; continue }
+                if (times[key] > 1 || l ~ /^["\047]/) { seen[key] = 1; bad[key] = 1; out(l); i++; continue }
+                seen[key] = 1
+                v = trim(substr(l, klen + 1))
+                has4 = 0; has6 = 0; quote = ""
+
+                # One line: key: [a, b]   (a comment may follow)
+                if (substr(v, 1, 1) == "[") {
+                    op = index(l, "[")
+                    tail = substr(l, op + 1)
+                    cl = index(tail, "]")
+                    after = (cl > 0) ? trim(substr(tail, cl + 1)) : ""
+                    if (cl == 0 || (after != "" && substr(after, 1, 1) != "#")) { bad[key] = 1; out(l); i++; continue }
+                    inner = substr(tail, 1, cl - 1)
+                    m = split(inner, part, ",")
+                    for (j = 1; j <= m; j++) note(part[j])
+                    if (has4 && has6) { ok[key] = 1; out(l); i++; continue }
+                    if (quote == "") quote = "\""
+                    add = ""
+                    if (!has4) add = quote "127.0.0.1" quote
+                    if (!has6) add = add (add == "" ? "" : ", ") quote "::1" quote
+                    body = inner
+                    sub(/[ \t]+$/, "", body)
+                    if (trim(body) == "") body = add
+                    else if (body ~ /,$/) body = body " " add
+                    else body = body ", " add
+                    out(substr(l, 1, op) body substr(tail, cl))
+                    i++; continue
+                }
+
+                # No value on the line: the list is the "- item" lines below it, or there is none.
+                if (v == "" || substr(v, 1, 1) == "#" || v ~ /^(null|~)([ \t]+#.*)?$/) {
+                    # Comment lines and empty lines may be between the items. A line that is
+                    # indented and is not an item means a form that is not changed here.
+                    j = i + 1; cnt = 0; lead = ""; last = i; odd = 0
+                    while (j <= NR) {
+                        item = line[j]
+                        if (item ~ /^[ \t\r]*$/ || item ~ /^[ \t]*#/) { j++; continue }
+                        if (item ~ /^[ \t]*-[ \t]/ || item ~ /^[ \t]*-[\r]?$/) {
+                            match(item, /^[ \t]*-[ \t]*/)
+                            if (cnt == 0) lead = substr(item, 1, RLENGTH)
+                            item = substr(item, RLENGTH + 1)
+                            sub(/[ \t]+#.*$/, "", item)
+                            note(item)
+                            cnt++; last = j; j++; continue
+                        }
+                        if (item ~ /^[ \t]/) odd = 1
+                        break
+                    }
+                    if (odd) { bad[key] = 1; out(l); i++; continue }
+                    if (cnt > 0) {
+                        for (k = i; k <= last; k++) out(line[k])
+                        if (has4 && has6) ok[key] = 1
+                        else {
+                            if (quote == "") quote = "\047"
+                            if (lead !~ /[ \t]$/) lead = lead " "
+                            if (!has4) out(lead quote "127.0.0.1" quote)
+                            if (!has6) out(lead quote "::1" quote)
+                        }
+                        i = last + 1; continue
+                    }
+                    comment = ""
+                    if (index(v, "#") > 0) comment = "  " substr(v, index(v, "#"))
+                    out(key ": [\"127.0.0.1\", \"::1\"]" comment)
+                    i++; continue
+                }
+
+                bad[key] = 1; out(l); i++
+            }
+            first = 1
+            for (i = 1; i <= n; i++) {
+                key = names[i] "TrustedProxies"
+                if (!(key in seen)) {
+                    if (first) {
+                        out("")
+                        out("# Added by the MediaMTX installer: requests that come through a reverse proxy on this")
+                        out("# server (Caddy) are checked as the real client, not as localhost.")
+                        first = 0
+                    }
+                    out(key ": [\"127.0.0.1\", \"::1\"]")
+                }
+                if (mode == "missing" && !(key in ok)) print key
+                if (mode == "unset" && (key in seen) && !(key in ok)) print key
+                if (mode == "unreadable" && (key in bad)) print key
+            }
+        }
+    ' "$2"
+}
+# Adds the addresses to FILE. Writes a copy and renames it over the original, so the file is never
+# half written. Returns 0 when the file was changed, 1 when it was not (nothing to do, or the lists
+# that are left are in a form it does not change: ask mtx_trusted_proxies_scan missing).
+mtx_ensure_trusted_proxies() {
+    local cfg=$1
+    if [ -z "$(mtx_trusted_proxies_scan missing "$cfg")" ]; then
+        return 1
+    fi
+    cp -p "$cfg" "$cfg.new" || return 1
+    if ! mtx_trusted_proxies_scan fix "$cfg" > "$cfg.new" || [ ! -s "$cfg.new" ] || cmp -s "$cfg" "$cfg.new"; then
+        rm -f "$cfg.new"
+        return 1
+    fi
+    sync "$cfg.new" 2> /dev/null || true
+    if ! mv -f "$cfg.new" "$cfg"; then
+        rm -f "$cfg.new"
+        return 1
+    fi
+    if command -v restorecon > /dev/null 2>&1; then
+        restorecon "$cfg" > /dev/null 2>&1 || true
+    fi
+    return 0
+}
+# <<< mtx_trusted_proxies
+
 # Disable MoQ. Unlike the Ubuntu script this one keeps upstream's shipped config, so a fresh install
 # inherits `moq: true` — relative cert paths (auto.key/auto.crt) written into the service's working
 # directory, which is / for the unit below. As root that write succeeds and litters the filesystem
@@ -330,15 +491,77 @@ anyone_can_publish() {
     ' "$1"
 }
 
+# Prints the actions (read, publish, playback) that a `user: any` entry gives to everyone: no password,
+# no IP limit, no path limit. Prints nothing when no entry does. Never fails, so `set -e` is safe (ops #2883).
+open_any_actions() {
+    awk '
+        function flush() {
+            if (is_any && open_ips && perm != "" && !scoped && !(perm in seen)) { seen[perm] = 1; list = (list == "" ? perm : list ", " perm) }
+            perm = ""; scoped = 0
+        }
+        /^authInternalUsers:/ { in_users = 1; next }
+        in_users && /^[^[:space:]#-]/ { flush(); in_users = 0 }
+        !in_users { next }
+        /^[[:space:]]*- user:/ { flush(); u = $3; gsub(/["\047]/, "", u); is_any = (u == "any"); open_ips = 1; ips_block = 0; next }
+        /^[[:space:]]*- action:/ {
+            flush(); ips_block = 0; a = $3; gsub(/["\047]/, "", a)
+            if (a == "publish" || a == "read" || a == "playback") perm = a
+            next
+        }
+        /^[[:space:]]*ips:/ {
+            open_ips = ($0 ~ /ips:[[:space:]]*(\[[[:space:]]*\])?[[:space:]]*$/)
+            ips_block = ($0 ~ /ips:[[:space:]]*$/)
+            next
+        }
+        ips_block && /^[[:space:]]*-[[:space:]]+[^[:space:]]/ { open_ips = 0; next }
+        /^[[:space:]]*permissions:/ { ips_block = 0; next }
+        /^[[:space:]]*path:/ {
+            p = $0; sub(/^[[:space:]]*path:[[:space:]]*/, "", p); gsub(/["\047[:space:]]/, "", p)
+            if (p != "") scoped = 1
+        }
+        END { if (in_users) flush(); if (list != "") print list; exit 0 }
+    ' "$1"
+}
+
 if [ "$KEEP_CONFIG" = "1" ]; then
     echo "Skipped: existing configuration keeps its users and passwords"
-    if anyone_can_publish "$CONFIG_FILE"; then
+    # The trusted-proxy lists are written further down, on a new configuration only. A file that
+    # is kept gets the two addresses where they are missing, and nothing else in it changes. The
+    # backup above was taken first, and Step 7 puts it back if MediaMTX does not start (ops #2873).
+    if mtx_ensure_trusted_proxies "$CFG"; then
         echo ""
-        echo "WARNING: this configuration lets ANYONE publish streams without a password"
-        echo "         (a 'user: any' entry with publish rights and no IP limit)."
-        echo "         Remove publish from that entry in $CONFIG_FILE (or in the web"
-        echo "         editor's Users tab) and add a named user instead, then:"
-        echo "         systemctl restart mediamtx"
+        echo "Added 127.0.0.1 and ::1 to the trusted proxy settings of this configuration"
+        echo "  (hls, webrtc, api, metrics, pprof and playback TrustedProxies), the same as a new install has."
+        echo "  MediaMTX now checks a request that comes through a reverse proxy on this server (Caddy)"
+        echo "  as the real client. A viewer or sender who used https://YOUR-DOMAIN/hls/... or /webrtc/..."
+        echo "  with no user and password now needs one (web editor: Users tab)."
+        echo ""
+    fi
+    PROXY_LISTS_LEFT=$(mtx_trusted_proxies_scan missing "$CFG" | tr '\n' ' ')
+    if [ -n "$PROXY_LISTS_LEFT" ]; then
+        echo ""
+        echo "WARNING: this installer could not add 127.0.0.1 and ::1 to these settings (they are written"
+        echo "         in a form it does not change): $PROXY_LISTS_LEFT"
+        echo "         Set each of them in $CONFIG_FILE so that the list has \"127.0.0.1\" and \"::1\""
+        echo "         (keep your own entries), then: systemctl restart mediamtx"
+        echo "         Until then MediaMTX checks requests that come through a reverse proxy on this"
+        echo "         server as localhost."
+        echo ""
+    fi
+    OPEN_ANY_ACTIONS=$(open_any_actions "$CONFIG_FILE")
+    if [ -n "$OPEN_ANY_ACTIONS" ]; then
+        echo ""
+        echo "WARNING: this configuration lets ANYONE use this server without a password"
+        echo "         (a 'user: any' entry with $OPEN_ANY_ACTIONS rights, no IP limit, no path limit)."
+        echo "         This installer does NOT change it, because some servers are open on purpose."
+        echo "         Old versions of this installer did not save the user name and password you"
+        echo "         typed, so there may be no named user yet."
+        echo "         To close it, do ONE of these:"
+        echo "           - In the web console, press 'Close it' in the red banner at the top."
+        echo "             The console keeps a backup of $CONFIG_FILE first."
+        echo "           - By hand: remove that 'user: any' entry from $CONFIG_FILE,"
+        echo "             add a named user with a password, then: systemctl restart mediamtx"
+        echo "         If it must stay open, you can ignore this warning."
         echo "         To start over with this installer's secure default, move"
         echo "         $CONFIG_FILE away and re-run this script."
         echo ""
@@ -456,6 +679,20 @@ else
     # localhost. Trust Caddy's X-Forwarded-For so they are checked as the real client,
     # not as the localhost user above.
     sed -i -E 's/^(hls|webrtc|api|metrics|pprof|playback)TrustedProxies:.*/\1TrustedProxies: ["127.0.0.1", "::1"]/' "$CFG"
+    # Do not go on when that line did not do its work: each of the six lists that upstream's file
+    # has must now hold the two addresses, and the two that the Caddy setup sends streams to (hls,
+    # webrtc) must be in the file. A list that upstream's file does not have is not added here:
+    # this MediaMTX does not know it (ops #2873).
+    PROXY_LISTS_LEFT=$({
+        mtx_trusted_proxies_scan unset "$CFG"
+        mtx_trusted_proxies_scan missing "$CFG" | grep -E '^(hls|webrtc)TrustedProxies$' || true
+    } | sort -u | tr '\n' ' ')
+    if [ -n "$PROXY_LISTS_LEFT" ]; then
+        echo "ERROR: could not write the trusted proxy settings into the new configuration: $PROXY_LISTS_LEFT"
+        echo "       The configuration was not installed. Please report this with the MediaMTX version ($LATEST_VERSION)."
+        rm -f "$CFG"
+        exit 1
+    fi
     # Browsers may not call the Control API from other origins (CSRF).
     sed -i -E 's/^apiAllowOrigins:.*/apiAllowOrigins: []/' "$CFG"
     # The web editor's Active Streams reads the Control API, which upstream ships
@@ -657,6 +894,11 @@ echo "  - 8000/udp  (RTP)"
 echo "  - 8001/udp  (RTCP)"
 echo "  - 8890/udp  (SRT)"
 echo ""
+if [ -n "${OPEN_ANY_ACTIONS:-}" ]; then
+    echo "WARNING: anyone can still use this server without a password ($OPEN_ANY_ACTIONS)."
+    echo "         Nothing was changed. See the warning above for how to close it."
+    echo ""
+fi
 echo "Next Steps:"
 echo "  1. Run the Caddy setup script for HTTPS/domain support"
 echo "  2. Edit /usr/local/etc/mediamtx.yml for advanced configuration"
