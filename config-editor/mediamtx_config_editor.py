@@ -7462,14 +7462,19 @@ HTML_TEMPLATE = '''
             // Direct mode: full https://domain:8888 URL, credential is required.
             const isProxied = streamUrl.startsWith('/hls-proxy/');
 
-            if (!isProxied && !hlsViewerCredential) {
+            // The browser blocks http video on an https console (mixed content). MediaMTX
+            // serves http when it holds no certificate (Rocky 9 Caddy script), so the
+            // console reads that video from this box itself.
+            const viaConsole = window.location.protocol === 'https:' && streamUrl.startsWith('http://');
+
+            if (!isProxied && !viaConsole && !hlsViewerCredential) {
                 alert('Viewer credential not loaded. Please refresh the page.');
                 return;
             }
 
-            const useAuth = !!hlsViewerCredential;
-            const username = hlsViewerCredential ? hlsViewerCredential.username : '';
-            const password = hlsViewerCredential ? hlsViewerCredential.password : '';
+            const useAuth = !viaConsole && !!hlsViewerCredential;
+            const username = useAuth ? hlsViewerCredential.username : '';
+            const password = useAuth ? hlsViewerCredential.password : '';
 
             // Resolve relative URL to absolute so the popup (about:blank) can fetch it
             const absoluteUrl = isProxied ? (window.location.origin + streamUrl) : streamUrl;
@@ -7482,6 +7487,9 @@ HTML_TEMPLATE = '''
             if (isProxied) streamPath = streamPath.replace(/^[/]hls-proxy/, '');
             streamPath = streamPath.replace(/^[/]+/, '').replace(/[/]index[.]m3u8$/, '');
             const streamName = /^[A-Za-z0-9_.~-]+([/][A-Za-z0-9_.~-]+)*$/.test(streamPath) ? streamPath : 'stream';
+            const playUrl = viaConsole
+                ? window.location.origin + '/watch-hls/' + streamName + '/index.m3u8'
+                : absoluteUrl;
 
             // playbackConfig is loaded once at page load; default to HLS so a
             // failed/absent fetch can never take the watch button offline.
@@ -7540,7 +7548,7 @@ HTML_TEMPLATE = '''
                                     window.__streamViewerPc = null;
                                 }
                                 var video = document.getElementById('player');
-                                var streamUrl = '${absoluteUrl}';
+                                var streamUrl = '${playUrl}';
                                 var useAuth = ${useAuth};
                                 var username = '${username}';
                                 var password = '${password}';
