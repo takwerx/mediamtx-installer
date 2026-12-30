@@ -5,6 +5,10 @@ Drone Video Streaming Infrastructure for Emergency Services
 https://github.com/takwerx/mediamtx-installer
 """
 
+# Version - used by auto-update checker. Keep it up here: consoles up to v2.1.28 read only the first
+# 5,000 characters of a backup to name its version (ops #2994).
+CURRENT_VERSION = "v2.1.29-dev"
+
 from flask import Flask, render_template_string, request, jsonify, redirect, url_for, session, send_file, Response
 from flask.sessions import SecureCookieSessionInterface
 from werkzeug.utils import secure_filename
@@ -159,8 +163,6 @@ def _refuse_cross_site_requests():
         return jsonify({'success': False, 'ok': False, 'error': _CROSS_SITE_MESSAGE}), 403
     return Response(_CROSS_SITE_MESSAGE, status=403, mimetype='text/plain')
 
-# Version - used by auto-update checker
-CURRENT_VERSION = "v2.1.29-dev"
 GITHUB_REPO = "takwerx/mediamtx-installer"
 GITHUB_RAW_URL = f"https://raw.githubusercontent.com/{GITHUB_REPO}/main/config-editor/mediamtx_config_editor.py"
 GITHUB_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
@@ -16083,11 +16085,11 @@ def rollback_webeditor():
         # Extract version from backup for response
         restored_version = 'unknown'
         try:
-            # Read a block, not "for line in f": f.tell() inside that loop raises OSError, and the
-            # except below hid it, so the version always stayed "unknown" (ops #1302).
+            # The whole file in one read. "for line in f" with f.tell() raised an OSError that the except
+            # hid (ops #1302), and reading only the first part missed a version line further down (ops #2994).
             with open(backup_path, 'r', errors='replace') as f:
-                head = f.read(5000)
-            found = re.search(r'^[ \t]*CURRENT_VERSION[ \t]*=[ \t]*["\']([^"\'\n]+)["\']', head, re.MULTILINE)
+                text = f.read()
+            found = re.search(r'^[ \t]*CURRENT_VERSION[ \t]*=[ \t]*["\']([^"\'\n]+)["\']', text, re.MULTILINE)
             if found:
                 restored_version = found.group(1).strip()
         except Exception:

@@ -11,7 +11,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from test_console_password_hashing import load_editor
+from test_console_password_hashing import EDITOR, load_editor
 
 # What a console from before password hashing (v2.1.14) does at login: plain-text compare.
 def old_build_login(stored, typed):
@@ -120,6 +120,20 @@ class RollbackLoginTest(unittest.TestCase):
         self.assertLess(build.index('CURRENT_VERSION'), 5000)
         r = self.rollback(self.backup(build))
         self.assertEqual(r.get_json()['restored_version'], 'v2.1.19')
+
+    def test_rollback_finds_a_version_line_past_5000_characters_ops2994(self):
+        header = '#!/usr/bin/env python3\n' + '# code added above the version line\n' * 200
+        build = header + 'CURRENT_VERSION = "v2.1.29"\ndef is_password_hashed(stored):\n    return True\n'
+        self.assertGreater(build.index('CURRENT_VERSION'), 5000)
+        r = self.rollback(self.backup(build))
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.get_json()['restored_version'], 'v2.1.29')
+
+    def test_editor_version_line_is_where_older_consoles_look_ops2994(self):
+        # Released consoles (2.1.22 to 2.1.28) read only the first 5,000 characters of a backup.
+        with open(EDITOR, encoding='utf-8') as f:
+            head = f.read(5000)
+        self.assertRegex(head, r'(?m)^CURRENT_VERSION = "v\d+\.\d+\.\d+(-dev)?"$')
 
     def test_rollback_version_stays_unknown_when_the_backup_has_none_ops1302(self):
         r = self.rollback(self.backup('def is_password_hashed(stored):\n    return True\n'))
