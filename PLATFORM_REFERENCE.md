@@ -187,6 +187,8 @@ Re-running an installer is how people update MediaMTX: the script fetches `relea
 - The release notes users see in the editor are the GitHub release body (`body` field), so they must be user-facing.
   PR checks now verify the version file against the newest tag and the notes (`.github/ci/release_hygiene.py`).
 - `CURRENT_VERSION` in the editor file is `vX.Y.Z` on main and `vX.Y.Z-dev` on dev (release skill, steps 3 and 7).
+  Keep that line within the first 5,000 characters of the file: the rollback of v2.1.22 to v2.1.28 reads only that much of a
+  backup, and answers `restored_version: "unknown"` when the line is further down (ops #2994, verified by unit test).
 
 ## 3. infra-TAK integration (sibling product, not ours to change here)
 
