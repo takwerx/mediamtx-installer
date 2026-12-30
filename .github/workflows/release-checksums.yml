@@ -1,0 +1,52 @@
+name: Release checksums
+
+# ops #2845: every published release carries `editor-checksums.sha256`, the SHA-256 of the two files a box
+# installs when it updates itself from the main channel (config-editor/mediamtx_config_editor.py and
+# config-editor/klv-to-cot.py), taken from the files AT THE RELEASE TAG. The console downloads that list
+# first and refuses to install a file that does not match it.
+#
+# The list shows up a few minutes after the release is published. A box that updates in that gap is told
+# to try again; nothing is installed. Re-run by hand if a release has no list: Actions tab, Release
+# checksums, Run workflow, and give the tag.
+#
+# Public repo, GitHub-hosted runner, the default token. The only write is `contents: write` on the one job,
+# to attach the file to the release. The tag name reaches the shell as an environment variable, never inside
+# the script text.
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to add the checksum list to (for example v2.1.29)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  checksums:
+    name: Attach editor-checksums.sha256
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write   # uploads one file to the release
+    env:
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.release.tag_name || inputs.tag }}
+          persist-credentials: false
+      - name: Write the list from the files at the tag
+        run: |
+          set -euo pipefail
+          cd config-editor
+          sha256sum mediamtx_config_editor.py klv-to-cot.py > "$RUNNER_TEMP/editor-checksums.sha256"
+          cat "$RUNNER_TEMP/editor-checksums.sha256"
+      - name: Attach it to the release
+        run: |
+          set -euo pipefail
+          gh release upload "$TAG" "$RUNNER_TEMP/editor-checksums.sha256" --clobber --repo "$GITHUB_REPOSITORY"

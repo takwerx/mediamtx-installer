@@ -380,12 +380,18 @@ else
         fi
     done
 
+    # Random 16-character password for the HLS viewer user, as the Ubuntu install makes one. The web
+    # console plays a stream with it (Watch button, share links); without the user a direct Watch
+    # stops with "Viewer credential not loaded" (ops #2849).
+    HLS_PASS=$(openssl rand -base64 16 | tr -d '/+=\n' | head -c 16)
+
     # Replace upstream's authInternalUsers list with our own (same layout as the
     # Ubuntu template):
     #   - localhost (internal FFmpeg, web editor test stream): read, publish, API, metrics
     #   - the user entered above: publish and read from anywhere
+    #   - hlsviewer: read only, the sign-in the web console's HLS player uses
     #   - anyone: read the teststream path only
-    MTX_USER="$MTX_USER" MTX_PASS="$MTX_PASS" awk '
+    MTX_USER="$MTX_USER" MTX_PASS="$MTX_PASS" HLS_PASS="$HLS_PASS" awk '
         /^authInternalUsers:/ {
             print "authInternalUsers:"
             print "# Internal FFmpeg - localhost only"
@@ -405,6 +411,12 @@ else
             print "  - action: publish"
             print "  - action: read"
             print "  - action: playback"
+            print "# HLS PLAYER"
+            print "- user: hlsviewer"
+            print "  pass: " ENVIRON["HLS_PASS"]
+            print "  ips: []"
+            print "  permissions:"
+            print "  - action: read"
             print "# Public test stream - no auth, teststream only"
             print "- user: any"
             print "  pass: \047\047"
@@ -420,7 +432,7 @@ else
         skipping && (/^[[:space:]]/ || /^-/ || /^$/) { next }
         { skipping = 0; print }
     ' "$CFG" > "$CFG.tmp"
-    if ! grep -qxF -- "- user: \"$MTX_USER\"" "$CFG.tmp" || anyone_can_publish "$CFG.tmp"; then
+    if ! grep -qxF -- "- user: \"$MTX_USER\"" "$CFG.tmp" || ! grep -qxF -- "  pass: $HLS_PASS" "$CFG.tmp" || anyone_can_publish "$CFG.tmp"; then
         rm -f "$CFG.tmp"
         echo "ERROR: could not replace the users in $CFG; credentials NOT configured"
         exit 1
@@ -454,7 +466,7 @@ else
         echo "WARNING: could not enable the MediaMTX API; the web editor's Active Streams won't work"
     fi
 
-    echo "Credentials configured: anonymous publishing is off, '$MTX_USER' can publish and read"
+    echo "Credentials configured: anonymous publishing is off, '$MTX_USER' can publish and read, 'hlsviewer' can read (HLS player)"
 
     # The configuration is finished: only now does it get its real name (ops #1315).
     sync
@@ -622,6 +634,10 @@ if [ "$KEEP_CONFIG" = "1" ]; then
 else
     echo "  - Username: $MTX_USER"
     echo "  - Password: $MTX_PASS"
+    echo "  - HLS Viewer Credentials (the web console's player uses these):"
+    echo "      Username: hlsviewer"
+    echo "      Password: $HLS_PASS"
+    echo "      (Change in Web Editor → Users & Auth tab)"
 fi
 echo "  - FFmpeg: Installed (HLS and transcoding enabled)"
 echo ""
