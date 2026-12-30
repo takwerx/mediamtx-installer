@@ -7,7 +7,7 @@ https://github.com/takwerx/mediamtx-installer
 
 # Version - used by auto-update checker. Keep it up here: consoles up to v2.1.28 read only the first
 # 5,000 characters of a backup to name its version (ops #2994).
-CURRENT_VERSION = "v2.1.29-dev"
+CURRENT_VERSION = "v2.1.30-dev"
 
 from flask import Flask, render_template_string, request, jsonify, redirect, url_for, session, send_file, Response
 from flask.sessions import SecureCookieSessionInterface
