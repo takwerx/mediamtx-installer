@@ -272,6 +272,37 @@ class EditorTrustedProxiesTest(unittest.TestCase):
         self.assertNotIn('playbackTrustedProxies', after)
         self.assertIn('WARNING: trusted proxy settings in mediamtx.yml not added: pprofTrustedProxies, playbackTrustedProxies', log)
 
+    def test_a_name_an_old_mediamtx_did_not_know_is_added_after_an_update(self):
+        self.make_binary(KEYS[:5])
+        first, log = self.start(OLD_CONFIG.replace('playbackTrustedProxies: []\n', ''))
+        self.assertNotIn('playbackTrustedProxies', first)
+        self.assertIn('not added: playbackTrustedProxies', log)
+        again, log = self.start(first)                  # still the old MediaMTX: the advice stays
+        self.assertEqual(again, first)
+        self.assertIn('not added: playbackTrustedProxies', log)
+        self.make_binary(KEYS)                          # MediaMTX updated, editor restarted
+        after, log = self.start(first)                  # red before ops #3026
+        self.assertTrue(after.startswith(first))
+        self.assertEqual(self.lists(after), {k: ['127.0.0.1', '::1'] for k in KEYS})
+        self.assertIn('(playbackTrustedProxies)', log)
+
+    def test_the_two_addresses_in_any_quote_style_and_order_count_as_ours(self):
+        for value in ("['127.0.0.1', '::1']", "[127.0.0.1, '::1']", '[ "::1","127.0.0.1" ]  # Caddy'):
+            with self.subTest(value=value):
+                after, _ = self.start(NO_KEYS_CONFIG + 'hlsTrustedProxies: %s\n' % value)
+                self.assertIn('hlsTrustedProxies: %s\n' % value, after)
+                self.assertEqual(self.lists(after)['playbackTrustedProxies'], ['127.0.0.1', '::1'])
+
+    def test_a_missing_name_is_not_added_when_a_list_differs_from_ours(self):
+        base = NO_KEYS_CONFIG + 'hlsTrustedProxies: %s\n' % BOTH
+        for line in ('webrtcTrustedProxies: []', 'webrtcTrustedProxies: [10.0.0.5]',
+                     'webrtcTrustedProxies: [127.0.0.1]', 'webrtcTrustedProxies: ["127.0.0.1", "::1", 10.0.0.5]',
+                     'webrtcTrustedProxies:\n- 127.0.0.1\n- "::1"'):
+            with self.subTest(line=line):
+                self.backup.reset_mock()
+                self.assert_untouched(base + line + '\n')
+        self.assert_untouched(base + '"webrtcTrustedProxies": []\n')
+
     def test_no_mediamtx_program_means_nothing_is_added(self):
         os.remove(self.binary)
         with mock.patch.object(self.m, 'write_config_text_atomic') as w:
