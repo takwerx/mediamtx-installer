@@ -160,7 +160,7 @@ def _refuse_cross_site_requests():
     return Response(_CROSS_SITE_MESSAGE, status=403, mimetype='text/plain')
 
 # Version - used by auto-update checker
-CURRENT_VERSION = "v2.1.29-dev"
+CURRENT_VERSION = "v2.1.30-dev"
 GITHUB_REPO = "takwerx/mediamtx-installer"
 GITHUB_RAW_URL = f"https://raw.githubusercontent.com/{GITHUB_REPO}/main/config-editor/mediamtx_config_editor.py"
 GITHUB_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
