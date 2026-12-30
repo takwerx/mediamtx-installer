@@ -19539,42 +19539,69 @@ def api_share_links_revoke():
 
 # === SHAREABLE WATCH LINKS ===
 
-def _watch_stream_impl(stream_name):
-    """Shareable HLS player page - credentials embedded server-side"""
-    # The name is written into the page's HTML and JS below, and the route takes
-    # nested paths (live/drone1), so allow only stream-path characters.
+# One answer for every name the watch page does not play: a stream that is not public,
+# a name that does not exist and a name with a bad shape must look the same.
+WATCH_NOT_FOUND = "Stream not found"
+
+# The file names MediaMTX serves from a stream's HLS folder: playlists (.m3u8), MPEG-TS
+# segments (.ts), and fMP4 init, segments and parts (.mp4, or .mp which it reads as .mp4).
+# To MediaMTX any other last segment is a stream path, so it is not a file of this stream.
+WATCH_HLS_FILE_RE = re.compile(r'^[A-Za-z0-9_~-][A-Za-z0-9_.~-]*\.(m3u8|ts|mp4|mp)$')
+
+
+def watch_allowed(stream_name):
+    """True when this request may watch this stream through /watch/ and /watch-hls/.
+
+    A signed-in console user watches every stream. A visitor with no sign-in watches
+    only a stream whose link sharing is set to Public (the static /watch/ link the
+    console copies; the default is Private, which uses token links). The answer comes
+    from the share-mode file alone, never from MediaMTX, so it is the same whether or
+    not the stream exists or is live.
+    """
     if not is_valid_stream_name(stream_name):
-        return "Stream not found", 404
+        return False
+    if session.get('logged_in'):
+        return True
+    modes = load_share_mode()
+    return isinstance(modes, dict) and modes.get(stream_name) == 'public'
+
+
+def watch_hls_split(subpath):
+    """(stream, file) when subpath is one HLS file directly inside a stream's own folder,
+    else None. The stream is everything before the last slash, so a rule for `live`
+    never covers `live/drone1`."""
+    stream, slash, name = (subpath or '').rpartition('/')
+    if not slash or not WATCH_HLS_FILE_RE.fullmatch(name):
+        return None
+    return stream, name
+
+
+def _watch_stream_impl(stream_name):
+    """Player page for one stream. The video comes from /watch-hls/ on this console."""
+    # The name is written into the page's HTML and JS below, and the route takes
+    # nested paths (live/drone1); watch_allowed() lets only stream-path characters pass.
+    if not watch_allowed(stream_name):
+        return WATCH_NOT_FOUND, 404
     try:
-        # Get HLS viewer credentials
-        cred = get_hlsviewer_credential()
-        if not cred:
-            return "Stream unavailable", 503
-        
-        # Get streaming domain
-        streaming = get_streaming_domain()
-        if is_hls_localhost_bound():
-            stream_url = f"/hls-proxy/{stream_name}/index.m3u8"
-        elif streaming['domain']:
-            stream_url = f"{streaming['protocol']}://{streaming['domain']}:8888/{stream_name}/index.m3u8"
-        else:
-            stream_url = f"http://{request.host.split(':')[0]}:8888/{stream_name}/index.m3u8"
-        
+        stream_url_js = json.dumps(f"/watch-hls/{stream_name}/index.m3u8")
+
         # Load theme for branding
         theme = load_theme()
+        page_title = html_escape(f"{stream_name} - {theme['headerTitle']}")
+        page_subtitle = html_escape(str(theme['subtitle']))
         hls_tuning = hls_player_tuning_js()
 
         return f'''<!DOCTYPE html>
 <html>
 <head>
-    <title>{stream_name} - {theme['headerTitle']}</title>
+    <title>{page_title}</title>
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
     <meta name="apple-mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-status-bar-style" content="black">
     <meta name="mobile-web-app-capable" content="yes">
     <meta name="theme-color" content="#000000">
-    <meta property="og:title" content="{stream_name} - {theme['headerTitle']}">
-    <meta property="og:description" content="Live stream from {theme['subtitle']}">
+    <meta property="og:title" content="{page_title}">
+    <meta property="og:description" content="Live stream from {page_subtitle}">
     <meta property="og:type" content="video.other">
     <script src="/static/hls.min.js"></script>
     <style>
@@ -19600,10 +19627,8 @@ def _watch_stream_impl(stream_name):
     <script>
         const video = document.getElementById('player');
         const errorOverlay = document.getElementById('error-overlay');
-        const streamUrl = '{stream_url}';
-        const username = '{cred["username"]}';
-        const password = '{cred["password"]}';
-        
+        const streamUrl = {stream_url_js};
+
         // Double-tap to fullscreen on mobile
         let lastTap = 0;
         video.addEventListener('touchend', function(e) {{
@@ -19637,12 +19662,7 @@ def _watch_stream_impl(stream_name):
             lastCt = -1;
             lastAdv = Date.now();
             if (Hls.isSupported()) {{
-                const hls = new Hls(Object.assign({{}}, {hls_tuning}, {{
-                    xhrSetup: function(xhr, url) {{
-                        const credentials = btoa(username + ':' + password);
-                        xhr.setRequestHeader('Authorization', 'Basic ' + credentials);
-                    }}
-                }}));
+                const hls = new Hls(Object.assign({{}}, {hls_tuning}));
                 hlsRef = hls;
                 hls.loadSource(streamUrl);
                 hls.attachMedia(video);
@@ -19682,7 +19702,7 @@ def _watch_stream_impl(stream_name):
                 }});
             }}
         }}
-        
+
         startPlayer();
     </script>
 </body>
@@ -19691,11 +19711,32 @@ def _watch_stream_impl(stream_name):
         print(f"ERROR watch page: {e}", flush=True)
         return "Stream unavailable", 503
 
-# Register /watch/ only when the infra-TAK LDAP overlay is NOT present.
+
+def _watch_hls_impl(subpath):
+    """The watch page's video: one HLS file of one stream, read from MediaMTX on this box.
+
+    The browser gets no MediaMTX login. The same rule as the page decides who may read
+    (watch_allowed), and a refusal is the page's own "not found" answer.
+    """
+    parts = watch_hls_split(subpath)
+    if not parts or not watch_allowed(parts[0]):
+        return WATCH_NOT_FOUND, 404
+    try:
+        data, ct = hls_fetch_for_share(subpath, request.query_string)
+    except Exception:
+        # Not live, or MediaMTX is down. No detail: the error text holds the upstream address.
+        return "Stream unavailable", 502
+    r = Response(data, content_type=ct)
+    r.headers['Cache-Control'] = 'no-cache'
+    return r
+
+
+# Register /watch/ and /watch-hls/ only when the infra-TAK LDAP overlay is NOT present.
 # The overlay provides its own visibility-aware /watch/ route; registering both
 # crashes Flask with "View function mapping is overwriting an existing endpoint".
 if not LDAP_OVERLAY_ACTIVE:
     watch_stream = app.route('/watch/<path:stream_name>', endpoint='watch_stream')(_watch_stream_impl)
+    watch_hls = app.route('/watch-hls/<path:subpath>', endpoint='watch_hls')(_watch_hls_impl)
 
 # === END SHAREABLE WATCH LINKS ===
 

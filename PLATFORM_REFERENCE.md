@@ -141,6 +141,11 @@ Re-running an installer is how people update MediaMTX: the script fetches `relea
 - ✅ verified 2026-12-28 on the same box: MediaMTX lets `127.0.0.1` read with no login (the `any` user is limited to loopback), so an HLS check from the box itself proves nothing about the viewer login. Test through the box's LAN address.
 - ⚠️ Rocky boxes installed before the fix keep their yml without `hlsviewer`: re-running the installer on a kept config does not edit it (see 1.7).
 
+### 1.10 HLS file names inside a stream's folder
+- 📖 source-checked 2026-12-28 (upstream `internal/servers/hls/http_server.go`, main branch; not yet seen on a box): the HLS server reads the last part of the address as a file only when it ends in `.m3u8`, `.ts`, `.mp4` or `.mp` (it reads `.mp` as `.mp4`). Any other address is a stream path: with no slash at the end it answers with a redirect to the same path plus `/`, and with the slash it answers with its own player page.
+- So a path that has one more part after a stream name (`live/x`) is the stream `live/x`, not a file of `live`. An editor route that passes HLS through for one stream must allow only one file name with one of those endings (`WATCH_HLS_FILE_RE` in the editor).
+- The editor's watch page (`/watch/<stream>`, standalone only) gets its video from the editor at `/watch-hls/<stream>/<file>`, which reads MediaMTX on `127.0.0.1` (see 1.3 for the `session` query and 1.9 for the loopback read).
+
 ---
 
 ## 2. Distribution and updates (GitHub)
