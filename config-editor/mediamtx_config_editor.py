@@ -6,6 +6,7 @@ https://github.com/takwerx/mediamtx-installer
 """
 
 from flask import Flask, render_template_string, request, jsonify, redirect, url_for, session, send_file, Response
+from flask.sessions import SecureCookieSessionInterface
 from werkzeug.utils import secure_filename
 from functools import wraps
 from werkzeug.security import generate_password_hash, check_password_hash
@@ -17,6 +18,7 @@ import subprocess
 import time
 from datetime import datetime, timedelta
 import secrets
+import hashlib
 import hmac
 import threading
 import ipaddress
@@ -24,12 +26,19 @@ import json
 import re
 import socket
 import shutil
+import tempfile
 import platform
 from urllib.parse import urlparse, quote
+from html import escape as html_escape
 import psutil  # For system metrics
 
 app = Flask(__name__)
 app.secret_key = secrets.token_hex(32)  # Generate secure secret key
+# Sign-in cookie (ops #2845): scripts on the page cannot read it (HttpOnly), and the browser does not send it
+# with a request that another website starts (SameSite=Lax; the link in the reset-password email still works).
+# "Secure" is set per request in _ConsoleSessionInterface below, not here.
+app.config['SESSION_COOKIE_HTTPONLY'] = True
+app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
 # Show which box this is in the console header (suggested by Mark) so multi-box users can tell instances apart.
 # Standalone: the OS hostname (the admin sets it). infra-TAK: the OS hostname is just the VM name, so use the
 # name the browser asked for -- Caddy passes Host through, so that is stream.<fqdn>.
@@ -63,8 +72,95 @@ def add_no_cache_headers(response):
         response.headers['Expires'] = '0'
     return response
 
+def _peer_is_loopback():
+    """True when the request came from this box (the reverse proxy on the same box, e.g. Caddy)."""
+    try:
+        return ipaddress.ip_address(str(request.remote_addr or '')).is_loopback
+    except ValueError:
+        return False
+
+def _request_is_https():
+    """True when the browser used HTTPS: the console itself, or the proxy on this box says so. A header
+    from any other address is not believed, so a plain-HTTP box never gets a cookie it cannot send back."""
+    if request.is_secure:
+        return True
+    if _peer_is_loopback():
+        proto = request.headers.get('X-Forwarded-Proto', '').split(',')[-1].strip().lower()
+        return proto == 'https'
+    return False
+
+class _ConsoleSessionInterface(SecureCookieSessionInterface):
+    """Mark the sign-in cookie Secure when the page came over HTTPS (ops #2845). The console also runs on
+    plain HTTP by address (no proxy); a Secure cookie there would never come back and nobody could sign in."""
+    def get_cookie_secure(self, app):
+        return _request_is_https()
+
+app.session_interface = _ConsoleSessionInterface()
+
+# A request that changes something must come from the console's own pages (ops #2845). The browser says where
+# a request came from in Sec-Fetch-Site and Origin (and Referer on old browsers). Scripts and tools that send
+# none of these (curl, infra-TAK on this box) are not browsers and are let through.
+_ALLOWED_ORIGINS_FILE = '/opt/mediamtx-webeditor/allowed_origins'
+_CROSS_SITE_MESSAGE = ('This request came from another website, so the console refused it and changed nothing. '
+                       'Reload the page and try again.')
+
+def _split_host_port(netloc, scheme):
+    """Lower-case host and port of a "host[:port]" text. The scheme gives the port when none is written."""
+    netloc = (netloc or '').strip().lower().rsplit('@', 1)[-1]
+    default = '443' if scheme == 'https' else '80'
+    if netloc.startswith('['):
+        host, _, rest = netloc.partition(']')
+        host += ']'
+        port = rest[1:] if rest.startswith(':') else ''
+    else:
+        host, _, port = netloc.partition(':')
+    return host, (port or default)
+
+def _extra_allowed_origins():
+    """Hosts the admin lists (one per line) for a proxy that is not on this box and rewrites the Host header."""
+    try:
+        with open(_ALLOWED_ORIGINS_FILE, 'r') as f:
+            return [ln.strip().lower() for ln in f if ln.strip() and not ln.lstrip().startswith('#')]
+    except OSError:
+        return []
+
+def _origin_is_own(origin_url):
+    """True when a browser's Origin or Referer URL points at the host the browser used to reach the console."""
+    parsed = urlparse(origin_url)
+    if parsed.scheme not in ('http', 'https') or not parsed.netloc:
+        return False
+    theirs = _split_host_port(parsed.netloc, parsed.scheme)
+    ours = [request.host]
+    if _peer_is_loopback():
+        ours += [h.strip() for h in request.headers.get('X-Forwarded-Host', '').split(',')[-1:] if h.strip()]
+    for host in ours:
+        if _split_host_port(host, parsed.scheme) == theirs:
+            return True
+    for host in _extra_allowed_origins():
+        if _split_host_port(host, parsed.scheme) == theirs:
+            return True
+    return False
+
+@app.before_request
+def _refuse_cross_site_requests():
+    if request.method in ('GET', 'HEAD', 'OPTIONS'):
+        return None
+    refuse = request.headers.get('Sec-Fetch-Site', '').lower() == 'cross-site'
+    if not refuse:
+        origin = request.headers.get('Origin')
+        referer = request.headers.get('Referer')
+        if origin is not None:
+            refuse = not _origin_is_own(origin)
+        elif referer:
+            refuse = not _origin_is_own(referer)
+    if not refuse:
+        return None
+    if request.path.startswith('/api/') and not _wants_a_page():
+        return jsonify({'success': False, 'ok': False, 'error': _CROSS_SITE_MESSAGE}), 403
+    return Response(_CROSS_SITE_MESSAGE, status=403, mimetype='text/plain')
+
 # Version - used by auto-update checker
-CURRENT_VERSION = "v2.1.28"
+CURRENT_VERSION = "v2.1.29"
 GITHUB_REPO = "takwerx/mediamtx-installer"
 GITHUB_RAW_URL = f"https://raw.githubusercontent.com/{GITHUB_REPO}/main/config-editor/mediamtx_config_editor.py"
 GITHUB_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
@@ -1257,6 +1353,35 @@ def password_problem(password):
         return 'That password is not allowed. Pick a different one.'
     return None
 
+# Limits for the access request form. The form fields carry the same numbers (maxlength).
+REG_NAME_MAX = 100
+REG_AGENCY_MAX = 100
+REG_EMAIL_MAX = 254
+REG_REASON_MAX = 1000
+
+# The same shape a browser accepts in an email field, and letters from any language.
+_EMAIL_LABEL = r"\w(?:[\w-]{0,61}\w)?"
+_EMAIL_RE = re.compile(r"[\w.!#$%&'*+/=?^`{|}~-]+@" + _EMAIL_LABEL + r"(?:\." + _EMAIL_LABEL + r")*")
+
+def email_problem(email):
+    """Return a message when the text is not an email address, else None."""
+    email = str(email or '')
+    if len(email) > REG_EMAIL_MAX or not _EMAIL_RE.fullmatch(email):
+        return 'Enter a valid email address, like name@agency.gov'
+    return None
+
+def registration_problem(full_name, email, agency, reason):
+    """Return a message when an access request has a field we do not accept, else None."""
+    if email_problem(email):
+        return email_problem(email)
+    if len(full_name) > REG_NAME_MAX:
+        return f'Full name: use {REG_NAME_MAX} characters or fewer'
+    if len(agency) > REG_AGENCY_MAX:
+        return f'Agency: use {REG_AGENCY_MAX} characters or fewer'
+    if len(reason) > REG_REASON_MAX:
+        return f'Reason for access: use {REG_REASON_MAX} characters or fewer'
+    return None
+
 def _write_initial_password_file(entries, heading='first login'):
     """Save the generated passwords (list of (username, password)) for the server admin. 0600, no race.
     Returns True when the file was written."""
@@ -1615,9 +1740,16 @@ def authenticate_user(username, password):
             return user['role']
     return None
 
-# Login throttle: too many failures from one address, or against one username, lock
-# that address / username out for a while. Kept in memory (a restart clears it).
+# Login throttle (ops #2845). Failures are counted three ways, each over LOGIN_WINDOW_SECONDS:
+#   - per address: LOGIN_MAX_FAILURES failures from one address lock that address.
+#   - per name and address: the same name from the same address. A person who types the wrong
+#     password for their own name is stopped here, and nobody else is touched.
+#   - per name, all addresses: a high ceiling (LOGIN_NAME_CEILING), so guesses spread over many
+#     addresses are still slowed. It used to be LOGIN_MAX_FAILURES, so five bad tries from anywhere locked a
+#     name out for its real owner. Now it takes many addresses to do that.
+# Kept in memory (a restart clears it).
 LOGIN_MAX_FAILURES = 5
+LOGIN_NAME_CEILING = 50
 LOGIN_WINDOW_SECONDS = 300
 _login_failures = {}
 _login_failures_lock = threading.Lock()
@@ -1644,32 +1776,116 @@ def _client_address():
         return peer
 
 def _login_keys(username):
-    return ('ip:' + _client_address(), 'user:' + str(username or '').strip().lower()[:64])
+    """(key, most failures allowed) pairs for this request."""
+    address = _client_address()
+    name = str(username or '').strip().lower()[:64]
+    return [('ip:' + address, LOGIN_MAX_FAILURES),
+            ('userip:' + name + '|' + address, LOGIN_MAX_FAILURES),
+            ('user:' + name, LOGIN_NAME_CEILING)]
 
 def login_wait_seconds(username, now=None):
     """Seconds this login must wait, or 0 if it may try."""
     now = time.time() if now is None else now
     wait = 0
     with _login_failures_lock:
-        for key in _login_keys(username):
+        for key, most in _login_keys(username):
             recent = [t for t in _login_failures.get(key, []) if now - t < LOGIN_WINDOW_SECONDS]
             if recent:
                 _login_failures[key] = recent
             else:
                 _login_failures.pop(key, None)
-            if len(recent) >= LOGIN_MAX_FAILURES:
+            if len(recent) >= most:
                 wait = max(wait, int(LOGIN_WINDOW_SECONDS - (now - recent[0])) + 1)
     return wait
 
 def record_login_failure(username, now=None):
     now = time.time() if now is None else now
     with _login_failures_lock:
-        for key in _login_keys(username):
+        for key, _most in _login_keys(username):
             _login_failures.setdefault(key, []).append(now)
 
 def clear_login_failures(username):
+    """A good sign-in clears this name's count from this address. The address count stays, so one address
+    cannot guess other names and reset its count by signing in to its own account."""
     with _login_failures_lock:
-        _login_failures.pop(_login_keys(username)[1], None)
+        _login_failures.pop(_login_keys(username)[1][0], None)
+
+# Sign-in sessions follow the account (ops #2845). The cookie holds the name, the role and a stamp made from the
+# stored password. On every request the console reads the account again: if the account is gone, or the password
+# changed, the sign-in ends. A changed role takes effect at once. Sessions of infra-TAK users (LDAP) carry no
+# stamp and are not in users.json; they are left alone.
+_users_cache = {'key': None, 'users': None}
+_users_cache_lock = threading.Lock()
+
+def _read_users_quietly():
+    """The accounts in users.json, or None when the file cannot be read. It only reads: unlike load_users() it
+    never creates or rotates an account. The result is kept until the file changes."""
+    try:
+        st = os.stat(USERS_FILE)
+        key = (st.st_mtime_ns, st.st_size, st.st_ino)
+        with _users_cache_lock:
+            if _users_cache['key'] == key:
+                return _users_cache['users']
+        with open(USERS_FILE, 'r') as f:
+            users = json.load(f)
+        if not isinstance(users, list) or not all(isinstance(u, dict) for u in users):
+            return None
+        with _users_cache_lock:
+            _users_cache['key'], _users_cache['users'] = key, users
+        return users
+    except (OSError, ValueError):
+        return None
+
+_stamp_cache = {}
+_STAMP_ROUNDS = 100000
+
+def _password_stamp(stored_password):
+    """Short tag of the stored password. It changes when the password changes. It reveals nothing
+    useful: it is a slow keyed hash (PBKDF2) and the key stays in this process. The slow hash runs once for
+    each stored value: the result is kept in memory, so a request costs a dictionary lookup."""
+    key = app.secret_key.encode() if isinstance(app.secret_key, str) else app.secret_key
+    stored = str(stored_password or '')
+    cache_key = (key, stored)
+    stamp = _stamp_cache.get(cache_key)
+    if stamp is None:
+        stamp = hashlib.pbkdf2_hmac('sha256', stored.encode('utf-8'), key, _STAMP_ROUNDS).hex()[:24]
+        if len(_stamp_cache) >= 256:
+            _stamp_cache.clear()
+        _stamp_cache[cache_key] = stamp
+    return stamp
+
+def start_local_session(username, role):
+    """Record a console sign-in. Call it after authenticate_user() so a legacy plain-text password has been
+    converted already and the stamp is of the stored value."""
+    session['logged_in'] = True
+    session['username'] = username
+    session['role'] = role
+    session['local_auth'] = True
+    stored = next((u.get('password') for u in (_read_users_quietly() or []) if u.get('username') == username), None)
+    session['pw_stamp'] = _password_stamp(stored)
+
+def refresh_session_stamp(username, stored_password):
+    """After the signed-in user changes their own password: keep this session, end the others."""
+    if session.get('local_auth') and session.get('username') == username:
+        session['pw_stamp'] = _password_stamp(stored_password)
+
+@app.before_request
+def _end_session_of_changed_account():
+    if not (session.get('logged_in') and session.get('local_auth')) or session.get('ldap_mode'):
+        return None
+    users = _read_users_quietly()
+    if users is None:
+        return None  # file unreadable for now: do not sign everybody out because of a read error
+    name = session.get('username')
+    account = next((u for u in users if u.get('username') == name), None)
+    if account is None or not hmac.compare_digest(str(session.get('pw_stamp', '')),
+                                                  _password_stamp(account.get('password'))):
+        session.clear()
+        return None
+    role = account.get('role')
+    if role != session.get('role'):
+        session['role'] = role
+    return None
 
 # Login Page Template
 LOGIN_TEMPLATE = '''
@@ -1971,20 +2187,20 @@ REGISTER_TEMPLATE = '''
         <form method="POST" action="/register">
             <div class="form-group">
                 <label>Full Name</label>
-                <input type="text" name="full_name" placeholder="John Smith" value="{{ full_name }}" required>
+                <input type="text" name="full_name" placeholder="John Smith" value="{{ full_name }}" maxlength="100" required>
             </div>
             <div class="form-group">
                 <label>Email</label>
-                <input type="email" id="reg-email" name="email" placeholder="john@agency.gov" value="{{ email }}" required oninput="checkEmailDomain()">
+                <input type="email" id="reg-email" name="email" placeholder="john@agency.gov" value="{{ email }}" maxlength="254" required oninput="checkEmailDomain()">
                 <p style="color: #999; font-size: 12px; margin-top: 5px;">Register with your .gov or .mil email address</p>
             </div>
             <div class="form-group">
                 <label>Agency / Organization</label>
-                <input type="text" name="agency" placeholder="e.g. City of Springfield Fire Dept" value="{{ agency }}" required>
+                <input type="text" name="agency" placeholder="e.g. City of Springfield Fire Dept" value="{{ agency }}" maxlength="100" required>
             </div>
             <div id="reason-group" class="form-group" style="display: none;">
                 <label>Reason for Access <span style="color: #ff9800;">*</span></label>
-                <textarea name="reason" id="reg-reason" placeholder="Please explain why you need access to this system..." style="width: 100%; padding: 12px; border: 2px solid #404040; border-radius: 6px; font-size: 16px; background: #1a1a1a; color: #e5e5e5; min-height: 80px; font-family: inherit; resize: vertical;">{{ reason }}</textarea>
+                <textarea name="reason" id="reg-reason" maxlength="1000" placeholder="Please explain why you need access to this system..." style="width: 100%; padding: 12px; border: 2px solid #404040; border-radius: 6px; font-size: 16px; background: #1a1a1a; color: #e5e5e5; min-height: 80px; font-family: inherit; resize: vertical;">{{ reason }}</textarea>
                 <p style="color: #ff9800; font-size: 12px; margin-top: 5px;">Required for non .gov/.mil email addresses</p>
             </div>
             <div class="form-group">
@@ -5202,16 +5418,16 @@ HTML_TEMPLATE = '''
                                 const watchUrl = window.location.origin + '/watch/' + stream.name;
                                 html += `<div style="background: #383838; border-radius: 8px; padding: 15px; border: 1px solid #4a4a4a;">`;
                                 html += `<div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px;">`;
-                                html += `<strong style="font-size: 16px;">${stream.name}</strong>`;
-                                html += `<span style="color: #4caf50; font-weight: bold;">${stream.readers} viewer${stream.readers !== 1 ? 's' : ''}</span>`;
+                                html += `<strong style="font-size: 16px;">${escapeHtml(stream.name)}</strong>`;
+                                html += `<span style="color: #4caf50; font-weight: bold;">${escapeHtml(stream.readers)} viewer${stream.readers !== 1 ? 's' : ''}</span>`;
                                 html += `</div>`;
                                 if (groupDisplay) {
-                                    html += `<div style="color: #4a9eff; font-size: 13px; margin-bottom: 10px;">${groupDisplay}</div>`;
+                                    html += `<div style="color: #4a9eff; font-size: 13px; margin-bottom: 10px;">${escapeHtml(groupDisplay)}</div>`;
                                 }
                                 html += `<div style="display: flex; gap: 10px; align-items: center; flex-wrap: wrap;">`;
-                                html += `<button class="share-mode-badge" data-stream-name="${escapeHtml(stream.name).replace(/'/g, "\\'")}" data-mode="${shareMode}" style="padding: 4px 10px; font-size: 12px; font-weight: bold; border-radius: 4px; border: none; cursor: pointer; background: ${shareMode === 'public' ? '#16a34a' : '#dc2626'}; color: #fff;" title="Link sharing: ${shareMode === 'public' ? 'Static link' : 'Token link'}. Click to toggle (admin).">${shareMode === 'public' ? 'Public' : 'Private'}</button>`;
-                                html += `<button class="watch-stream-btn" data-url="${stream.hls_url}" data-name="${escapeHtml(stream.name)}" data-stream-name="${stream.name}" style="flex: 1; padding: 12px; font-size: 15px; background: #4CAF50; color: white; border: none; border-radius: 6px; cursor: pointer;">▶️ Watch</button>`;
-                                html += `<button class="share-link-btn" data-stream-name="${escapeHtml(stream.name).replace(/'/g, "\\'")}" data-share-mode="${shareMode}" style="padding: 12px 16px; font-size: 15px; background: #2196F3; color: white; border: none; border-radius: 6px; cursor: pointer; min-width: 100px;">🔗 Share</button>`;
+                                html += `<button class="share-mode-badge" data-stream-name="${escapeHtml(stream.name).replace(/'/g, "\\'")}" data-mode="${escapeHtml(shareMode)}" style="padding: 4px 10px; font-size: 12px; font-weight: bold; border-radius: 4px; border: none; cursor: pointer; background: ${shareMode === 'public' ? '#16a34a' : '#dc2626'}; color: #fff;" title="Link sharing: ${shareMode === 'public' ? 'Static link' : 'Token link'}. Click to toggle (admin).">${shareMode === 'public' ? 'Public' : 'Private'}</button>`;
+                                html += `<button class="watch-stream-btn" data-url="${escapeHtml(stream.hls_url)}" data-name="${escapeHtml(stream.name)}" data-stream-name="${escapeHtml(stream.name)}" style="flex: 1; padding: 12px; font-size: 15px; background: #4CAF50; color: white; border: none; border-radius: 6px; cursor: pointer;">▶️ Watch</button>`;
+                                html += `<button class="share-link-btn" data-stream-name="${escapeHtml(stream.name).replace(/'/g, "\\'")}" data-share-mode="${escapeHtml(shareMode)}" style="padding: 12px 16px; font-size: 15px; background: #2196F3; color: white; border: none; border-radius: 6px; cursor: pointer; min-width: 100px;">🔗 Share</button>`;
                                 html += `</div>`;
                                 html += `</div>`;
                             });
@@ -5232,31 +5448,31 @@ HTML_TEMPLATE = '''
                             html += '<tr style="border-bottom: 1px solid #4a4a4a;">';
                             
                             // Group column
-                            let groupDisplay = stream.publisher_group || '<span style="color: #666;">-</span>';
+                            let groupDisplay = stream.publisher_group ? escapeHtml(stream.publisher_group) : '<span style="color: #666;">-</span>';
                             html += `<td style="padding: 12px;"><span style="color: #4a9eff; font-weight: bold;">${groupDisplay}</span></td>`;
                             
                             // User column
-                            let userDisplay = stream.publisher_username ? `@${stream.publisher_username}` : '<span style="color: #666;">-</span>';
+                            let userDisplay = stream.publisher_username ? `@${escapeHtml(stream.publisher_username)}` : '<span style="color: #666;">-</span>';
                             html += `<td style="padding: 12px;"><span style="color: #999;">${userDisplay}</span></td>`;
                             
                             // Stream name column + share mode badge
-                            html += `<td style="padding: 12px;"><strong>${stream.name}</strong> <button class="share-mode-badge" data-stream-name="${escapeHtml(stream.name).replace(/'/g, "\\'")}" data-mode="${shareMode}" style="margin-left:8px;padding:2px 8px;font-size:11px;font-weight:bold;border-radius:4px;border:none;cursor:pointer;background:${shareMode === 'public' ? '#16a34a' : '#dc2626'};color:#fff;" title="Link sharing: ${shareMode === 'public' ? 'Static link' : 'Token link'}. Click to toggle (admin).">${shareMode === 'public' ? 'Public' : 'Private'}</button></td>`;
+                            html += `<td style="padding: 12px;"><strong>${escapeHtml(stream.name)}</strong> <button class="share-mode-badge" data-stream-name="${escapeHtml(stream.name).replace(/'/g, "\\'")}" data-mode="${escapeHtml(shareMode)}" style="margin-left:8px;padding:2px 8px;font-size:11px;font-weight:bold;border-radius:4px;border:none;cursor:pointer;background:${shareMode === 'public' ? '#16a34a' : '#dc2626'};color:#fff;" title="Link sharing: ${shareMode === 'public' ? 'Static link' : 'Token link'}. Click to toggle (admin).">${shareMode === 'public' ? 'Public' : 'Private'}</button></td>`;
                             
                             // Show viewer count with breakdown
-                            let viewerDisplay = `<strong style="color: #4caf50;">${stream.readers}</strong>`;
+                            let viewerDisplay = `<strong style="color: #4caf50;">${escapeHtml(stream.readers)}</strong>`;
                             if (stream.reader_breakdown && Object.keys(stream.reader_breakdown).length > 0) {
                                 viewerDisplay += `<div style="font-size: 11px; color: #999; margin-top: 4px;">`;
                                 const breakdown = Object.entries(stream.reader_breakdown)
-                                    .map(([type, count]) => `${type}: ${count}`)
+                                    .map(([type, count]) => `${escapeHtml(type)}: ${escapeHtml(count)}`)
                                     .join(' | ');
                                 viewerDisplay += breakdown;
                                 viewerDisplay += `</div>`;
                             }
                             html += `<td style="padding: 12px; text-align: center;">${viewerDisplay}</td>`;
                             html += `<td style="padding: 12px; text-align: center;">`;
-                            html += `<button class="watch-stream-btn" data-url="${stream.hls_url}" data-name="${escapeHtml(stream.name)}" data-stream-name="${stream.name}" style="padding: 8px 16px; font-size: 14px; display: inline-flex; align-items: center; gap: 6px; background: #4CAF50; color: white; border: none; border-radius: 4px; cursor: pointer;">`;
+                            html += `<button class="watch-stream-btn" data-url="${escapeHtml(stream.hls_url)}" data-name="${escapeHtml(stream.name)}" data-stream-name="${escapeHtml(stream.name)}" style="padding: 8px 16px; font-size: 14px; display: inline-flex; align-items: center; gap: 6px; background: #4CAF50; color: white; border: none; border-radius: 4px; cursor: pointer;">`;
                             html += `<span style="font-size: 16px;">▶️</span> Watch</button>`;
-                            html += ` <button class="share-link-btn" data-stream-name="${escapeHtml(stream.name).replace(/'/g, "\\'")}" data-share-mode="${shareMode}" style="padding: 8px 16px; font-size: 14px; background: #2196F3; color: white; border: none; border-radius: 4px; cursor: pointer;">🔗 Share</button>`;
+                            html += ` <button class="share-link-btn" data-stream-name="${escapeHtml(stream.name).replace(/'/g, "\\'")}" data-share-mode="${escapeHtml(shareMode)}" style="padding: 8px 16px; font-size: 14px; background: #2196F3; color: white; border: none; border-radius: 4px; cursor: pointer;">🔗 Share</button>`;
                             html += `</td>`;
                             html += '</tr>';
                         });
@@ -5467,8 +5683,8 @@ HTML_TEMPLATE = '''
                     
                     // Sort users
                     data.users.sort(function(a, b) {
-                        var aVal = (a[userSortField] || '').toLowerCase();
-                        var bVal = (b[userSortField] || '').toLowerCase();
+                        var aVal = String(a[userSortField] || '').toLowerCase();
+                        var bVal = String(b[userSortField] || '').toLowerCase();
                         if (aVal < bVal) return -1 * userSortDir;
                         if (aVal > bVal) return 1 * userSortDir;
                         return 0;
@@ -5483,16 +5699,20 @@ HTML_TEMPLATE = '''
                     html += '<th style="padding:12px;text-align:left">Actions</th>';
                     html += '</tr></thead><tbody>';
                     
+                    const signedInUser = {{ username|tojson }};
                     data.users.forEach(user => {
-                        html += `<tr id="user-row-${user.username}" style="border-bottom: 1px solid #4a4a4a;">`;
-                        html += `<td style="padding: 12px;"><strong>${user.username}</strong></td>`;
-                        html += `<td style="padding: 12px; color: #4a9eff; font-size: 13px;">${user.agency || '<span style="color:#666;">—</span>'}</td>`;
-                        html += `<td style="padding: 12px; color: #999; font-size: 13px;">${user.email || '<span style="color:#666;">—</span>'}</td>`;
-                        html += `<td style="padding: 12px;">${user.role}</td>`;
+                        // Each saved value is shown as text (escapeHtml). The buttons read their
+                        // values from data- attributes, so a name with an apostrophe still works.
+                        const name = escapeHtml(user.username);
+                        html += `<tr id="user-row-${name}" style="border-bottom: 1px solid #4a4a4a;">`;
+                        html += `<td style="padding: 12px;"><strong>${name}</strong></td>`;
+                        html += `<td style="padding: 12px; color: #4a9eff; font-size: 13px;">${user.agency ? escapeHtml(user.agency) : '<span style="color:#666;">—</span>'}</td>`;
+                        html += `<td style="padding: 12px; color: #999; font-size: 13px;">${user.email ? escapeHtml(user.email) : '<span style="color:#666;">—</span>'}</td>`;
+                        html += `<td style="padding: 12px;">${escapeHtml(user.role)}</td>`;
                         html += `<td style="padding: 12px; white-space: nowrap;">`;
-                        html += `<button class="btn" style="padding: 6px 12px; font-size: 13px; background: #2196F3; color: white; border: none; border-radius: 4px; cursor: pointer; margin-right: 6px;" onclick="editUser('${user.username}', '${user.email || ''}', '${user.agency || ''}', '${user.role}')">✏️ Edit</button>`;
-                        if (user.username !== '{{ username }}') {
-                            html += `<button class="btn btn-danger" style="padding: 6px 12px; font-size: 13px;" onclick="deleteUser('${user.username}')">🗑 Delete</button>`;
+                        html += `<button class="btn" style="padding: 6px 12px; font-size: 13px; background: #2196F3; color: white; border: none; border-radius: 4px; cursor: pointer; margin-right: 6px;" data-username="${name}" data-email="${escapeHtml(user.email)}" data-agency="${escapeHtml(user.agency)}" data-role="${escapeHtml(user.role)}" onclick="editUser(this.dataset.username, this.dataset.email, this.dataset.agency, this.dataset.role)">✏️ Edit</button>`;
+                        if (user.username !== signedInUser) {
+                            html += `<button class="btn btn-danger" style="padding: 6px 12px; font-size: 13px;" data-username="${name}" onclick="deleteUser(this.dataset.username)">🗑 Delete</button>`;
                         } else {
                             html += '<span style="color: #999; font-size: 12px;">(you)</span>';
                         }
@@ -5507,16 +5727,17 @@ HTML_TEMPLATE = '''
         function editUser(username, email, agency, role) {
             const row = document.getElementById('user-row-' + username);
             if (!row) return;
+            const name = escapeHtml(username);
             row.innerHTML = `
-                <td style="padding: 12px;"><strong>${username}</strong></td>
-                <td style="padding: 8px;"><input type="text" id="edit-agency-${username}" value="${agency}" style="width: 100%; padding: 8px; background: #1a1a1a; color: #e5e5e5; border: 1px solid #555; border-radius: 4px; font-size: 13px;" placeholder="Agency / Org"></td>
-                <td style="padding: 8px;"><input type="email" id="edit-email-${username}" value="${email}" style="width: 100%; padding: 8px; background: #1a1a1a; color: #e5e5e5; border: 1px solid #555; border-radius: 4px; font-size: 13px;" placeholder="user@email.com"></td>
-                <td style="padding: 8px;"><select id="edit-role-${username}" style="padding: 8px; background: #1a1a1a; color: #e5e5e5; border: 1px solid #555; border-radius: 4px; font-size: 13px;">
+                <td style="padding: 12px;"><strong>${name}</strong></td>
+                <td style="padding: 8px;"><input type="text" id="edit-agency-${name}" value="${escapeHtml(agency)}" style="width: 100%; padding: 8px; background: #1a1a1a; color: #e5e5e5; border: 1px solid #555; border-radius: 4px; font-size: 13px;" placeholder="Agency / Org"></td>
+                <td style="padding: 8px;"><input type="email" id="edit-email-${name}" value="${escapeHtml(email)}" style="width: 100%; padding: 8px; background: #1a1a1a; color: #e5e5e5; border: 1px solid #555; border-radius: 4px; font-size: 13px;" placeholder="user@email.com"></td>
+                <td style="padding: 8px;"><select id="edit-role-${name}" style="padding: 8px; background: #1a1a1a; color: #e5e5e5; border: 1px solid #555; border-radius: 4px; font-size: 13px;">
                     <option value="viewer" ${role === 'viewer' ? 'selected' : ''}>Viewer</option>
                     <option value="admin" ${role === 'admin' ? 'selected' : ''}>Admin</option>
                 </select></td>
                 <td style="padding: 8px; white-space: nowrap;">
-                    <button class="btn" style="padding: 6px 12px; font-size: 13px; background: #4CAF50; color: white; border: none; border-radius: 4px; cursor: pointer; margin-right: 6px;" onclick="saveUserEdit('${username}')">💾 Save</button>
+                    <button class="btn" style="padding: 6px 12px; font-size: 13px; background: #4CAF50; color: white; border: none; border-radius: 4px; cursor: pointer; margin-right: 6px;" data-username="${name}" onclick="saveUserEdit(this.dataset.username)">💾 Save</button>
                     <button class="btn btn-secondary" style="padding: 6px 12px; font-size: 13px;" onclick="loadWebUsers()">Cancel</button>
                 </td>`;
         }
@@ -5591,8 +5812,8 @@ HTML_TEMPLATE = '''
                         html += `<option value="viewer">Viewer</option>`;
                         html += `<option value="admin">Admin</option>`;
                         html += `</select>`;
-                        html += `<button onclick="approveRegistration('${escapeHtml(reg.username)}', ${index})" style="padding: 8px 16px; background: #4CAF50; color: white; border: none; border-radius: 4px; cursor: pointer; font-size: 14px;">✅ Approve</button>`;
-                        html += `<button onclick="denyRegistration('${escapeHtml(reg.username)}')" style="padding: 8px 16px; background: #f44336; color: white; border: none; border-radius: 4px; cursor: pointer; font-size: 14px;">❌ Deny</button>`;
+                        html += `<button data-username="${escapeHtml(reg.username)}" onclick="approveRegistration(this.dataset.username, ${index})" style="padding: 8px 16px; background: #4CAF50; color: white; border: none; border-radius: 4px; cursor: pointer; font-size: 14px;">✅ Approve</button>`;
+                        html += `<button data-username="${escapeHtml(reg.username)}" onclick="denyRegistration(this.dataset.username)" style="padding: 8px 16px; background: #f44336; color: white; border: none; border-radius: 4px; cursor: pointer; font-size: 14px;">❌ Deny</button>`;
                         html += `</div></div></div>`;
                     });
                     container.innerHTML = html;
@@ -7241,14 +7462,19 @@ HTML_TEMPLATE = '''
             // Direct mode: full https://domain:8888 URL, credential is required.
             const isProxied = streamUrl.startsWith('/hls-proxy/');
 
-            if (!isProxied && !hlsViewerCredential) {
+            // The browser blocks http video on an https console (mixed content). MediaMTX
+            // serves http when it holds no certificate (Rocky 9 Caddy script), so the
+            // console reads that video from this box itself.
+            const viaConsole = window.location.protocol === 'https:' && streamUrl.startsWith('http://');
+
+            if (!isProxied && !viaConsole && !hlsViewerCredential) {
                 alert('Viewer credential not loaded. Please refresh the page.');
                 return;
             }
 
-            const useAuth = !!hlsViewerCredential;
-            const username = hlsViewerCredential ? hlsViewerCredential.username : '';
-            const password = hlsViewerCredential ? hlsViewerCredential.password : '';
+            const useAuth = !viaConsole && !!hlsViewerCredential;
+            const username = useAuth ? hlsViewerCredential.username : '';
+            const password = useAuth ? hlsViewerCredential.password : '';
 
             // Resolve relative URL to absolute so the popup (about:blank) can fetch it
             const absoluteUrl = isProxied ? (window.location.origin + streamUrl) : streamUrl;
@@ -7261,6 +7487,9 @@ HTML_TEMPLATE = '''
             if (isProxied) streamPath = streamPath.replace(/^[/]hls-proxy/, '');
             streamPath = streamPath.replace(/^[/]+/, '').replace(/[/]index[.]m3u8$/, '');
             const streamName = /^[A-Za-z0-9_.~-]+([/][A-Za-z0-9_.~-]+)*$/.test(streamPath) ? streamPath : 'stream';
+            const playUrl = viaConsole
+                ? window.location.origin + '/watch-hls/' + streamName + '/index.m3u8'
+                : absoluteUrl;
 
             // playbackConfig is loaded once at page load; default to HLS so a
             // failed/absent fetch can never take the watch button offline.
@@ -7319,7 +7548,7 @@ HTML_TEMPLATE = '''
                                     window.__streamViewerPc = null;
                                 }
                                 var video = document.getElementById('player');
-                                var streamUrl = '${absoluteUrl}';
+                                var streamUrl = '${playUrl}';
                                 var useAuth = ${useAuth};
                                 var username = '${username}';
                                 var password = '${password}';
@@ -7641,7 +7870,9 @@ HTML_TEMPLATE = '''
                 '"': '&quot;',
                 "'": '&#039;'
             };
-            return text.replace(/[&<>"']/g, function(m) { return map[m]; });
+            // A missing value shows as nothing; a number shows as its digits.
+            var value = (text === null || text === undefined) ? '' : String(text);
+            return value.replace(/[&<>"']/g, function(m) { return map[m]; });
         }
         
         function copyToClipboard(text) {
@@ -8175,6 +8406,7 @@ HTML_TEMPLATE = '''
             // Start conversion and download
             fetch(`/api/recordings/convert-mp4/${filename}`)
                 .then(response => {
+                    if (response.status === 429) throw new Error('Two MP4 downloads are being prepared already. Wait for one to finish, then try again.');
                     if (!response.ok) throw new Error('Conversion failed');
                     return response.blob();
                 })
@@ -9197,12 +9429,15 @@ HTML_TEMPLATE = '''
                 startDashboardRefresh();
             }
             
+            {% if role == 'admin' %}
             // Stagger status checks to avoid overwhelming the backend
+            // (admin tabs only: the viewer page has none of these controls)
             setTimeout(loadPublicAccessStatus, 100);
             setTimeout(loadTestStreamViewerStatus, 300);
             setTimeout(loadSRTPassphraseStatus, 500);
             setTimeout(loadProtocolStatuses, 700);
             setTimeout(loadMediaMTXUsers, 900);
+            {% endif %}
         });
         
         // === THEME / STYLING FUNCTIONS ===
@@ -10068,6 +10303,49 @@ def get_backups():
     except:
         return []
 
+def write_config_text_atomic(text, path=None):
+    """Replace the config file with `text` so a reader sees the old file or the new one, never half.
+
+    MediaMTX watches the folder of mediamtx.yml and reloads on a write or a create of that name
+    (confwatcher.go, v1.22.1). A write in place empties the file first, so a reload that starts in
+    that moment reads defaults (ops #2635: every publish on an unnamed path got 400 until the next
+    reload). So: write a temp file in the same folder, copy the owner and mode, then rename it onto
+    the name. A temp file has another name, so it starts no reload; the rename does, once.
+    When the folder is not writable for us, or the rename is refused (a bind-mounted file), fall back
+    to the old write in place: a config that is changed in place beats a config that is not changed."""
+    target = os.path.realpath(path or CONFIG_FILE)   # a symlinked mediamtx.yml stays a symlink
+    tmp = os.path.join(os.path.dirname(target), '.' + os.path.basename(target) + '.%d.new' % os.getpid())
+    try:
+        try:
+            st = os.stat(target)
+        except FileNotFoundError:
+            st = None
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, 'w') as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        if st is not None:
+            os.chmod(tmp, st.st_mode & 0o7777)
+            try:
+                os.chown(tmp, st.st_uid, st.st_gid)
+            except OSError:
+                pass   # not root: the new file keeps our owner
+            if shutil.which('chcon'):   # SELinux (Rocky): same label as the file it replaces
+                subprocess.run(['chcon', '--reference=' + target, tmp], capture_output=True, timeout=5)
+        os.replace(tmp, target)
+        return 'atomic'
+    except Exception as e:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        print(f"WARNING: could not replace {target} through a temp file ({e}); writing it in place", flush=True)
+    with open(target, 'w') as f:
+        f.write(text)
+    return 'in place'
+
+
 def backup_config_file(reason):
     """Copy mediamtx.yml into BACKUP_DIR so it shows up under Restore.
 
@@ -10109,9 +10387,7 @@ def login():
         
         if role:
             clear_login_failures(username)
-            session['logged_in'] = True
-            session['username'] = username
-            session['role'] = role
+            start_local_session(username, role)
             return redirect(url_for('index'))
         else:
             record_login_failure(username)
@@ -10141,10 +10417,12 @@ def register():
         return redirect(url_for('login'))
     
     if request.method == 'POST':
-        full_name = request.form.get('full_name', '').strip()
+        # A name and an agency are one line: a line break or a tab becomes one space.
+        full_name = ' '.join(request.form.get('full_name', '').split())
         email = request.form.get('email', '').strip()
-        agency = request.form.get('agency', '').strip()
-        reason = request.form.get('reason', '').strip()
+        agency = ' '.join(request.form.get('agency', '').split())
+        # A browser sends each line break in the reason as two characters; count it as one.
+        reason = request.form.get('reason', '').replace('\r\n', '\n').strip()
         username = request.form.get('username', '').strip().lower()
         password = request.form.get('password', '').strip()
         confirm = request.form.get('confirm_password', '').strip()
@@ -10156,6 +10434,8 @@ def register():
         error = None
         if not all([full_name, email, agency, username, password]):
             error = 'All fields are required'
+        elif registration_problem(full_name, email, agency, reason):
+            error = registration_problem(full_name, email, agency, reason)
         elif not is_gov_email and not reason:
             error = 'Please provide a reason for access when using a non-government email'
         elif len(username) < 3:
@@ -10202,16 +10482,17 @@ def register():
         try:
             theme = load_theme()
             login_url = console_url('login')
-            reason_html = f'<tr><td style="padding: 8px; color: #666;">Reason</td><td style="padding: 8px; color: #ff9800;">{reason}</td></tr>' if reason else ''
+            # The mail is HTML: each typed value goes in as text.
+            reason_html = f'<tr><td style="padding: 8px; color: #666;">Reason</td><td style="padding: 8px; color: #ff9800;">{html_escape(reason)}</td></tr>' if reason else ''
             subject = f"[{theme['headerTitle']}] New Access Request: {full_name}"
             body = f"""
             <div style="font-family: Arial, sans-serif; max-width: 500px; margin: 0 auto; padding: 20px;">
                 <h2 style="color: #ff9800;">📋 New Access Request</h2>
                 <table style="width: 100%; border-collapse: collapse;">
-                    <tr><td style="padding: 8px; color: #666;">Name</td><td style="padding: 8px;"><strong>{full_name}</strong></td></tr>
-                    <tr><td style="padding: 8px; color: #666;">Agency</td><td style="padding: 8px;"><strong>{agency}</strong></td></tr>
-                    <tr><td style="padding: 8px; color: #666;">Email</td><td style="padding: 8px;">{email}</td></tr>
-                    <tr><td style="padding: 8px; color: #666;">Username</td><td style="padding: 8px;">{username}</td></tr>
+                    <tr><td style="padding: 8px; color: #666;">Name</td><td style="padding: 8px;"><strong>{html_escape(full_name)}</strong></td></tr>
+                    <tr><td style="padding: 8px; color: #666;">Agency</td><td style="padding: 8px;"><strong>{html_escape(agency)}</strong></td></tr>
+                    <tr><td style="padding: 8px; color: #666;">Email</td><td style="padding: 8px;">{html_escape(email)}</td></tr>
+                    <tr><td style="padding: 8px; color: #666;">Username</td><td style="padding: 8px;">{html_escape(username)}</td></tr>
                     {reason_html}
                 </table>
                 <p style="margin-top: 15px;"><a href="{login_url}" style="display: inline-block; padding: 12px 24px; background: #ff9800; color: white; text-decoration: none; border-radius: 6px; font-weight: bold;">Review in Web Editor</a></p>
@@ -10473,6 +10754,7 @@ def change_password():
     # Update password
     current_user['password'] = hash_password(new_password)
     save_users(users)
+    refresh_session_stamp(username, current_user['password'])  # this session stays; any other session ends
     if username == 'admin':
         clear_initial_password_file()
     
@@ -10915,7 +11197,7 @@ def api_approve_registration():
         body = f"""
         <div style="font-family: Arial, sans-serif; max-width: 500px; margin: 0 auto; padding: 20px;">
             <h2 style="color: #4CAF50;">✅ Access Approved</h2>
-            <p>Hi <strong>{reg.get('full_name', username)}</strong>,</p>
+            <p>Hi <strong>{html_escape(str(reg.get('full_name', username)))}</strong>,</p>
             <p>Your access request to <strong>{theme['headerTitle']}</strong> has been approved. You can now log in with your username and password.</p>
             <p style="margin-top: 15px;"><a href="{login_url}" style="display: inline-block; padding: 12px 24px; background: #4CAF50; color: white; text-decoration: none; border-radius: 6px; font-weight: bold;">Log In Now</a></p>
             <hr style="border: 1px solid #ddd; margin-top: 20px;">
@@ -10950,7 +11232,7 @@ def api_deny_registration():
             body = f"""
             <div style="font-family: Arial, sans-serif; max-width: 500px; margin: 0 auto; padding: 20px;">
                 <h2 style="color: #f44336;">Access Request Denied</h2>
-                <p>Hi <strong>{reg.get('full_name', username)}</strong>,</p>
+                <p>Hi <strong>{html_escape(str(reg.get('full_name', username)))}</strong>,</p>
                 <p>Your access request to <strong>{theme['headerTitle']}</strong> has been denied. Please contact the administrator for more information.</p>
                 <hr style="border: 1px solid #ddd; margin-top: 20px;">
                 <p style="color: #999; font-size: 12px;">{theme['headerTitle']} · MediaMTX Config Editor {CURRENT_VERSION}</p>
@@ -11419,7 +11701,7 @@ def api_revoke_stream_key():
 
 
 @app.route('/api/mediamtx/users')
-@login_required
+@admin_api_required
 def api_get_mediamtx_users():
     """Get list of MediaMTX authorized users (excludes localhost exemption and hidden teststream viewer)"""
     
@@ -12136,7 +12418,7 @@ def save_hls():
         return redirect(f'/?message={quote(flash_failure("HLS settings were not saved", e))}&message_type=danger&tab={tab}')
 
 @app.route('/get_yaml')
-@login_required
+@admin_api_required
 def get_yaml():
     """Get current YAML content"""
     try:
@@ -12238,7 +12520,7 @@ def save_yaml():
         return redirect(f'/?message={quote(flash_failure("The YAML text is valid but was not saved", e))}&message_type=danger&tab={tab}')
 
 @app.route('/validate_yaml', methods=['POST'])
-@login_required
+@admin_required
 def validate_yaml():
     yaml_content = request.form.get('yaml_content')
 
@@ -12312,8 +12594,12 @@ def restore_backup(backup_name):
     except Exception as e:
         return redirect(f'/?message={quote(flash_failure("The backup was not restored", e))}&message_type=danger&tab={tab}')
 
+# Live log views open at one time. Each one holds a journalctl process until its page closes.
+LOG_STREAM_MAX = 8
+LOG_STREAM_SLOTS = threading.BoundedSemaphore(LOG_STREAM_MAX)
+
 @app.route('/stream_logs')
-@login_required
+@admin_api_required
 def stream_logs():
     """Stream MediaMTX logs in real-time using Server-Sent Events.
 
@@ -12342,12 +12628,13 @@ def stream_logs():
             universal_newlines=True,
             bufsize=1
         )
-        # Say something immediately: a response that sends nothing is what a proxy
-        # kills, and what leaves the pane blank with no explanation.
-        yield ": open\n\n"
         _open = [process.stdout, process.stderr]
         _last = _t.monotonic()
         try:
+            # Say something immediately: a response that sends nothing is what a proxy
+            # kills, and what leaves the pane blank with no explanation.
+            # (Inside the try: a page that closes right here must stop journalctl too.)
+            yield ": open\n\n"
             while True:
                 # NOTE: a closed pipe stays permanently "ready" in select(), so a stream
                 # that has hit EOF must be dropped from the set -- otherwise the loop
@@ -12385,11 +12672,21 @@ def stream_logs():
             except Exception:
                 pass
     
-    return app.response_class(generate(), mimetype='text/event-stream')
+    def limited():
+        # The slot is taken when the answer starts to go out, so an answer that is never read holds none.
+        if not LOG_STREAM_SLOTS.acquire(blocking=False):
+            yield "data: [log viewer] Too many log views are open. Close one and try again.\n\n"
+            return
+        try:
+            yield from generate()
+        finally:
+            LOG_STREAM_SLOTS.release()
+
+    return app.response_class(limited(), mimetype='text/event-stream')
 
 
 @app.route('/api/yaml/content')
-@login_required
+@admin_api_required
 def api_yaml_content():
     """Get current YAML content"""
     try:
@@ -12404,7 +12701,7 @@ if not os.path.exists(TEST_VIDEO_DIR):
     os.makedirs(TEST_VIDEO_DIR)
 
 @app.route('/api/test/upload', methods=['POST'])
-@login_required
+@admin_api_required
 def upload_test_video():
     """Upload test video (admin only)"""
     if session.get('role') != 'admin':
@@ -12426,7 +12723,7 @@ def upload_test_video():
         return jsonify({'success': False, 'error': str(e)}), 500
 
 @app.route('/api/test/files')
-@login_required
+@admin_api_required
 def list_test_files():
     """List test files"""
     try:
@@ -12444,7 +12741,7 @@ def list_test_files():
         return jsonify({'error': str(e)}), 500
 
 @app.route('/api/test/delete/<filename>', methods=['POST'])
-@login_required
+@admin_api_required
 def delete_test_file(filename):
     """Delete test file (admin only)"""
     if session.get('role') != 'admin':
@@ -12466,7 +12763,7 @@ def delete_test_file(filename):
         return jsonify({'success': False, 'error': str(e)}), 500
 
 @app.route('/api/test/optimize/<filename>', methods=['POST'])
-@login_required
+@admin_api_required
 def optimize_test_file(filename):
     """Optimize test file with FFmpeg for better compatibility (admin only)"""
     if session.get('role') != 'admin':
@@ -12705,6 +13002,28 @@ def _preflight_remote_target(host, port, protocol, timeout=6):
     finally:
         s.close()
 
+
+# A remote push target is a host name or an IPv4 address: letters, numbers, dots, dashes and
+# underscores, starting with a letter or a number, 253 characters at most (ops #2819). An IPv6
+# address in square brackets is taken too. The host goes into a URL and a command line, so
+# anything else (a space, a slash, a quote, an @) is refused.
+REMOTE_PUSH_HOST_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,252}|\[[0-9A-Fa-f:.]{2,45}\]')
+REMOTE_PUSH_HOST_ERROR = ('Host/IP can only have letters, numbers, dots, dashes and underscores '
+                          '(for example 203.0.113.10 or video.example.com). '
+                          'Put an IPv6 address in square brackets.')
+REMOTE_PUSH_PORT_ERROR = 'Port must be a number between 1 and 65535'
+
+
+def remote_push_host_ok(host):
+    """True when `host` is a plain host name, an IPv4 address or [IPv6 address] (see REMOTE_PUSH_HOST_RE)."""
+    return isinstance(host, str) and REMOTE_PUSH_HOST_RE.fullmatch(host) is not None
+
+
+def remote_push_port_ok(port):
+    """True when `port` is the text of a whole number from 1 to 65535."""
+    return isinstance(port, str) and port.isascii() and port.isdigit() and len(port) <= 5 and 1 <= int(port) <= 65535
+
+
 def srt_passphrase_args(passphrase):
     """ffmpeg arguments that carry an SRT passphrase (ops #1869).
 
@@ -12731,7 +13050,7 @@ def log_safe_path_defaults(config):
     return safe
 
 @app.route('/api/test/stream/start/<filename>', methods=['POST'])
-@login_required
+@admin_api_required
 def start_test_stream(filename):
     """Start streaming test file"""
     global test_stream_process, test_stream_filename
@@ -12746,10 +13065,12 @@ def start_test_stream(filename):
                 test_stream_process.wait()
             test_stream_process = None
         
-        filepath = os.path.join(TEST_VIDEO_DIR, filename)
-        if not os.path.exists(filepath):
+        # Only a file the Test Streams list shows can play: a .ts file in the test video folder.
+        if not filename.endswith('.ts') or not os.path.isdir(TEST_VIDEO_DIR) \
+                or filename not in os.listdir(TEST_VIDEO_DIR):
             return jsonify({'success': False, 'error': 'File not found'}), 404
-        
+        filepath = os.path.join(TEST_VIDEO_DIR, filename)
+
         # Read SRT passphrase from config (from pathDefaults)
         config = load_config()
         srt_passphrase = ''
@@ -12789,7 +13110,7 @@ def start_test_stream(filename):
         return jsonify({'success': False, 'error': str(e)}), 500
 
 @app.route('/api/test/stream/stop', methods=['POST'])
-@login_required
+@admin_api_required
 def stop_test_stream():
     """Stop streaming test file"""
     global test_stream_process, test_stream_filename
@@ -12813,7 +13134,7 @@ def stop_test_stream():
         return jsonify({'success': False, 'error': str(e)}), 500
 
 @app.route('/api/test/stream/status')
-@login_required
+@admin_api_required
 def get_test_stream_status():
     """Get current streaming status"""
     global test_stream_process, test_stream_filename
@@ -12826,7 +13147,7 @@ def get_test_stream_status():
 
 
 @app.route('/api/test/remote/start', methods=['POST'])
-@login_required
+@admin_api_required
 def start_remote_push():
     """Push an uploaded test file to a REMOTE server via RTSP or SRT.
 
@@ -12862,8 +13183,12 @@ def start_remote_push():
             return jsonify({'success': False, 'error': 'Protocol must be rtsp or srt'}), 400
         if not host:
             return jsonify({'success': False, 'error': 'Host/IP is required'}), 400
-        if not port.isdigit() or not (1 <= int(port) <= 65535):
-            return jsonify({'success': False, 'error': 'Port must be a number between 1 and 65535'}), 400
+        if not remote_push_port_ok(port):
+            return jsonify({'success': False, 'error': REMOTE_PUSH_PORT_ERROR}), 400
+        # Checked before the pre-flight, so the console never looks up or connects to
+        # a target that is not a plain host name or an IP address.
+        if not remote_push_host_ok(host):
+            return jsonify({'success': False, 'error': REMOTE_PUSH_HOST_ERROR}), 400
 
         # --- Pre-flight: name resolution + reachability ---
         # Done BEFORE stopping the current push, so a typo'd target doesn't kill a
@@ -13065,11 +13390,13 @@ def start_remote_push():
         # gst_env() puts our editor-owned plugin dir on GST_PLUGIN_PATH so a
         # locally-installed rtspclientsink is found. Harmless for the FFmpeg
         # branch, which ignores the variable.
+        # rfc3640_audio: the AAC goes out as MPEG4-GENERIC, not LATM, so a far MediaMTX
+        # can make HLS and a recording from it (ops #2833). Ignored by the FFmpeg branch.
         remote_push_process = subprocess.Popen(
             cmd,
             stdout=remote_push_log_handle,
             stderr=remote_push_log_handle,
-            env=gst_env()
+            env=gst_env(rfc3640_audio=True)
         )
         remote_push_target = {
             'filename': filename,
@@ -13089,7 +13416,7 @@ def start_remote_push():
 
 
 @app.route('/api/test/remote/stop', methods=['POST'])
-@login_required
+@admin_api_required
 def stop_remote_push():
     """Stop the remote-push FFmpeg process"""
     global remote_push_process, remote_push_target, remote_push_log_handle
@@ -13118,7 +13445,7 @@ def stop_remote_push():
 
 
 @app.route('/api/test/remote/status')
-@login_required
+@admin_api_required
 def get_remote_push_status():
     """Get current remote-push status.
 
@@ -13189,14 +13516,14 @@ def get_remote_push_status():
 
 
 @app.route('/api/test/remote/profiles', methods=['GET'])
-@login_required
+@admin_api_required
 def list_remote_push_profiles():
     """List saved remote-target profiles"""
     return jsonify({'profiles': load_remote_push_profiles()})
 
 
 @app.route('/api/test/remote/profiles/save', methods=['POST'])
-@login_required
+@admin_api_required
 def save_remote_push_profile():
     """Save (create or overwrite) a remote-target profile by name"""
     try:
@@ -13211,11 +13538,20 @@ def save_remote_push_profile():
         if protocol not in ('rtsp', 'srt'):
             return jsonify({'success': False, 'error': 'Protocol must be rtsp or srt'}), 400
 
+        # A profile may be saved with no host or port yet (as before). A value that is
+        # set must be one that Start accepts, so a saved profile cannot hold a bad target.
+        host = str(data.get('host') or '').strip()
+        port = str(data.get('port') or '').strip()
+        if host and not remote_push_host_ok(host):
+            return jsonify({'success': False, 'error': REMOTE_PUSH_HOST_ERROR}), 400
+        if port and not remote_push_port_ok(port):
+            return jsonify({'success': False, 'error': REMOTE_PUSH_PORT_ERROR}), 400
+
         profiles = load_remote_push_profiles()
         profiles[name] = {
             'protocol': protocol,
-            'host': (data.get('host') or '').strip(),
-            'port': str(data.get('port') or '').strip(),
+            'host': host,
+            'port': port,
             'path': (data.get('path') or '').strip(),
             'username': (data.get('username') or '').strip(),
             'password': data.get('password') or '',
@@ -13231,7 +13567,7 @@ def save_remote_push_profile():
 
 
 @app.route('/api/test/remote/profiles/delete', methods=['POST'])
-@login_required
+@admin_api_required
 def delete_remote_push_profile():
     """Delete a saved remote-target profile by name"""
     try:
@@ -13248,7 +13584,7 @@ def delete_remote_push_profile():
 
 
 @app.route('/api/stream-urls')
-@login_required
+@admin_api_required
 def get_stream_urls():
     """Get stream URLs for test streams"""
     # Get streaming domain and protocol from MediaMTX config
@@ -13409,7 +13745,7 @@ def find_public_any_block(lines):
 
 
 @app.route('/api/public-access/status')
-@login_required
+@admin_api_required
 def get_public_access_status():
     """Check if PUBLIC access is enabled - reads directly from YAML file"""
     try:
@@ -13473,7 +13809,7 @@ def toggle_public_access():
         return jsonify({'success': False, 'error': str(e)}), 500
 
 @app.route('/api/teststream-viewer/status')
-@login_required
+@admin_api_required
 def get_teststream_viewer_status():
     """Check if teststream viewer is enabled - reads directly from YAML file"""
     try:
@@ -13575,7 +13911,7 @@ def api_hlsviewer_credential():
         return jsonify({'error': 'hlsviewer credential not found'}), 404
 
 @app.route('/api/srt-passphrase/status')
-@login_required
+@admin_api_required
 def get_srt_passphrase_status():
     """Check if SRT passphrase is set - reads directly from YAML file"""
     try:
@@ -13685,7 +14021,7 @@ def toggle_srt_passphrase():
         return jsonify({'success': False, 'error': str(e)}), 500
 
 @app.route('/api/protocols/status')
-@login_required
+@admin_api_required
 def get_protocols_status():
     """Get enable/disable status for all protocols"""
     try:
@@ -13920,7 +14256,7 @@ def _read_recording_settings():
 
 
 @app.route('/api/recordings/settings')
-@login_required
+@admin_api_required
 def get_recording_settings():
     """Get current recording settings from MediaMTX config"""
     try:
@@ -14095,7 +14431,7 @@ def save_recording_settings():
 
 
 @app.route('/api/recordings/disk-usage')
-@login_required
+@admin_api_required
 def get_disk_usage():
     """Get disk usage stats"""
     try:
@@ -14113,7 +14449,7 @@ def get_disk_usage():
         return jsonify({'total': 0, 'used': 0, 'free': 0})
 
 @app.route('/api/recordings/list')
-@login_required
+@admin_api_required
 def list_recordings():
     """List all recorded files with expiration info"""
     try:
@@ -14205,7 +14541,7 @@ def list_recordings():
         return jsonify({'recordings': []})
 
 @app.route('/api/recordings/download/<filename>')
-@login_required
+@admin_api_required
 def download_recording(filename):
     """Download a recording"""
     try:
@@ -14219,10 +14555,25 @@ def download_recording(filename):
     except Exception as e:
         return jsonify({'error': str(e)}), 500
 
+# MP4 conversions that run at one time. Each one is an ffmpeg and a temp file as large as the recording.
+MP4_CONVERT_MAX = 2
+MP4_CONVERT_SLOTS = threading.BoundedSemaphore(MP4_CONVERT_MAX)
+MP4_CONVERT_BUSY_ERROR = 'Two MP4 downloads are being prepared already. Wait for one to finish, then try again.'
+
 @app.route('/api/recordings/convert-mp4/<filename>')
-@login_required
+@admin_api_required
 def convert_mp4(filename):
     """Convert .ts recording to MP4 on-the-fly and serve for download"""
+    if not MP4_CONVERT_SLOTS.acquire(blocking=False):
+        return jsonify({'error': MP4_CONVERT_BUSY_ERROR}), 429
+    try:
+        return convert_mp4_now(filename)
+    finally:
+        # The slot is for the ffmpeg run; the download itself goes on after this.
+        MP4_CONVERT_SLOTS.release()
+
+def convert_mp4_now(filename):
+    """The conversion and the download answer for convert_mp4."""
     temp_mp4 = None
     try:
         # Find the .ts file
@@ -14306,6 +14657,98 @@ def hls_session_file_ok(name):
     stem, ext = os.path.splitext(name)
     return ext in ('.m3u8', '.ts') and 0 < len(stem) <= 64 and HLS_SESSION_STEM_RE.fullmatch(stem) is not None
 
+# Limits on the work the recording player starts. Each Watch makes one playback session: a temp
+# folder, and one ffmpeg that writes the playlist and the segments into it.
+HLS_SESSION_IDLE_SECONDS = 30 * 60   # a session that nothing read for this long is removed
+HLS_SESSION_MAX = 8                  # sessions kept at one time (the one not used for the longest time goes first)
+HLS_CONVERT_MAX = 3                  # playback ffmpeg runs at one time
+HLS_CONVERT_TIMEOUT = 30 * 60        # seconds one playback ffmpeg may run
+HLS_SESSIONS = {}                    # session id -> {'name': name on disk, 'used': clock time, 'busy': ffmpeg runs}
+HLS_SESSIONS_LOCK = threading.Lock()
+HLS_CONVERT_BUSY_ERROR = 'Too many recordings are being prepared for playback. Try again in a minute.'
+
+def hls_session_folder(session_id):
+    """(temp folder, folder of this playback session)."""
+    import tempfile
+    temp_root = os.path.realpath(tempfile.gettempdir())
+    return temp_root, os.path.normpath(os.path.join(temp_root, f"mediamtx_hls_{session_id}"))
+
+def hls_remove_folder(folder):
+    """Remove a playback folder when it is a real folder of this editor (never a link)."""
+    import stat as stat_mod
+    try:
+        folder_stat = os.lstat(folder)
+        if stat_mod.S_ISDIR(folder_stat.st_mode) and folder_stat.st_uid == os.geteuid():
+            shutil.rmtree(folder, ignore_errors=True)
+    except OSError:
+        pass
+
+def hls_session_new(session_id, name_on_disk):
+    """Record a new playback session, and remove the sessions and folders that are not in use."""
+    now = time.time()
+    with HLS_SESSIONS_LOCK:
+        gone = [sid for sid, s in HLS_SESSIONS.items()
+                if not s['busy'] and now - s['used'] > HLS_SESSION_IDLE_SECONDS]
+        for sid in gone:
+            del HLS_SESSIONS[sid]
+        spare = sorted((sid for sid, s in HLS_SESSIONS.items() if not s['busy']),
+                       key=lambda sid: HLS_SESSIONS[sid]['used'])
+        while len(HLS_SESSIONS) >= HLS_SESSION_MAX and spare:
+            sid = spare.pop(0)
+            del HLS_SESSIONS[sid]
+            gone.append(sid)
+        HLS_SESSIONS[session_id] = {'name': name_on_disk, 'used': now, 'busy': False}
+        known = set(HLS_SESSIONS)
+    for sid in gone:
+        hls_remove_folder(hls_session_folder(sid)[1])
+    # Folders an earlier run of the editor left: old, ours, and not a session of this run.
+    temp_root = hls_session_folder(session_id)[0]
+    try:
+        entries = os.listdir(temp_root)
+    except OSError:
+        entries = []
+    for entry in entries:
+        sid = entry[len('mediamtx_hls_'):] if entry.startswith('mediamtx_hls_') else ''
+        if not HLS_SESSION_ID_RE.fullmatch(sid) or sid in known:
+            continue
+        folder = os.path.join(temp_root, entry)
+        try:
+            if now - os.lstat(folder).st_mtime > HLS_SESSION_IDLE_SECONDS:
+                hls_remove_folder(folder)
+        except OSError:
+            pass
+
+def hls_session_use(session_id):
+    """Name of the recording this playback session is for (and mark it as in use), or None."""
+    with HLS_SESSIONS_LOCK:
+        s = HLS_SESSIONS.get(session_id)
+        if s is None:
+            return None
+        s['used'] = time.time()
+        return s['name']
+
+def hls_convert_begin(session_id):
+    """Say if this request may start the ffmpeg of a session: 'start', 'running' (it runs already),
+    'full' (HLS_CONVERT_MAX others run) or 'gone' (the session is not known any more)."""
+    with HLS_SESSIONS_LOCK:
+        s = HLS_SESSIONS.get(session_id)
+        if s is None:
+            return 'gone'
+        if s['busy']:
+            return 'running'
+        if sum(1 for other in HLS_SESSIONS.values() if other['busy']) >= HLS_CONVERT_MAX:
+            return 'full'
+        s['busy'] = True
+        return 'start'
+
+def hls_convert_end(session_id):
+    """The ffmpeg of a session ended."""
+    with HLS_SESSIONS_LOCK:
+        s = HLS_SESSIONS.get(session_id)
+        if s is not None:
+            s['busy'] = False
+            s['used'] = time.time()
+
 def find_recording(filename):
     """Full path of the recording with this exact file name under RECORDINGS_DIR, or None.
 
@@ -14324,7 +14767,7 @@ def js_string(value):
     return json.dumps(str(value)).replace('<', '\\u003c').replace('>', '\\u003e').replace('&', '\\u0026')
 
 @app.route('/api/recordings/play/<filename>')
-@login_required
+@admin_api_required
 def play_recording(filename):
     """Serve HLS.js player with on-the-fly HLS generation"""
     try:
@@ -14339,6 +14782,8 @@ def play_recording(filename):
         import uuid
         from html import escape as html_escape
         session_id = str(uuid.uuid4())
+        # The playback route answers only for a session that is recorded here
+        hls_session_new(session_id, name_on_disk)
 
         # Build HLS stream URL (the name is URL-quoted, then written as a JS string)
         hls_url = f"/api/recordings/hls/{session_id}/{quote(name_on_disk, safe='')}/index.m3u8"
@@ -14407,7 +14852,7 @@ def play_recording(filename):
         return Response("Error loading player. See the editor log.", status=500, mimetype='text/plain')
 
 @app.route('/api/recordings/hls/<session_id>/<filename>/<path:hls_file>')
-@login_required
+@admin_api_required
 def serve_hls_recording(session_id, filename, hls_file):
     """Generate and serve HLS playlist/segments on-the-fly"""
     try:
@@ -14421,16 +14866,22 @@ def serve_hls_recording(session_id, filename, hls_file):
         if not HLS_SESSION_ID_RE.fullmatch(session_id) or not hls_session_file_ok(hls_file):
             return "File not found", 404
         session_id = str(uuid.UUID(session_id))
-        
-        # Find source recording
+
+        # Only a session the player page made gets a folder and an ffmpeg
+        session_name = hls_session_use(session_id)
+        if session_name is None:
+            return "File not found", 404
+
+        # Find source recording (the one this session was made for)
         source_path = find_recording(filename)
-        
+
         if not source_path:
             return "Recording not found", 404
-        
+        if os.path.basename(source_path) != session_name:
+            return "File not found", 404
+
         # Create temp directory for this session (ours only, and a real folder, not a link)
-        temp_root = os.path.realpath(tempfile.gettempdir())
-        temp_dir = os.path.normpath(os.path.join(temp_root, f"mediamtx_hls_{session_id}"))
+        temp_root, temp_dir = hls_session_folder(session_id)
         if not temp_dir.startswith(temp_root + os.sep):
             return "File not found", 404
         os.makedirs(temp_dir, mode=0o700, exist_ok=True)
@@ -14442,21 +14893,36 @@ def serve_hls_recording(session_id, filename, hls_file):
         
         # If playlist doesn't exist, start FFmpeg to generate HLS
         if not os.path.exists(playlist_path):
-            # Start FFmpeg in background to generate HLS
+            # Start FFmpeg in background to generate HLS: one for a session, a few for the editor
             def generate_hls():
-                subprocess.run([
-                    'ffmpeg', '-i', source_path,
-                    '-c', 'copy',
-                    '-f', 'hls',
-                    '-hls_time', '2',
-                    '-hls_list_size', '0',
-                    '-hls_flags', 'independent_segments',
-                    playlist_path
-                ], stderr=subprocess.DEVNULL)
-            
-            thread = threading.Thread(target=generate_hls, daemon=True)
-            thread.start()
-            
+                try:
+                    subprocess.run([
+                        'ffmpeg', '-i', source_path,
+                        '-c', 'copy',
+                        '-f', 'hls',
+                        '-hls_time', '2',
+                        '-hls_list_size', '0',
+                        '-hls_flags', 'independent_segments',
+                        playlist_path
+                    ], stderr=subprocess.DEVNULL, timeout=HLS_CONVERT_TIMEOUT)
+                except subprocess.TimeoutExpired:
+                    print("WARNING: recording playback: ffmpeg was stopped at its time limit", flush=True)
+                finally:
+                    hls_convert_end(session_id)
+
+            may_start = hls_convert_begin(session_id)
+            if may_start == 'gone':
+                return "File not found", 404
+            if may_start == 'full':
+                return HLS_CONVERT_BUSY_ERROR, 503
+            if may_start == 'start':
+                try:
+                    thread = threading.Thread(target=generate_hls, daemon=True)
+                    thread.start()
+                except Exception:
+                    hls_convert_end(session_id)
+                    raise
+
             # Wait for playlist to be created (up to 5 seconds)
             import time
             for _ in range(50):
@@ -14695,6 +15161,42 @@ def resync_ldap_overlay(overlay_file='/opt/mediamtx-webeditor/mediamtx_ldap_over
     return True, f'{picked}; replaced installed overlay from {_stamp(have_mtime)}'
 
 
+# The main channel installs a release only when its files match the SHA-256 list the release carries
+# (ops #2845). The list is a release asset, written by .github/workflows/release-checksums.yml from the files at
+# the release tag. So a changed copy on the download server, or a file that is not the one the release was cut
+# from, is refused. The dev channel follows a branch tip and has no list: it is not checked.
+EDITOR_CHECKSUMS_ASSET = 'editor-checksums.sha256'
+EDITOR_SIDECAR_NAME = 'klv-to-cot.py'
+EDITOR_FILE_NAME = 'mediamtx_config_editor.py'
+
+def editor_checksums_url(tag):
+    return f'https://github.com/{GITHUB_REPO}/releases/download/{quote(tag, safe="")}/{EDITOR_CHECKSUMS_ASSET}'
+
+def fetch_editor_checksums(tag, ctx):
+    """({file name: sha256}, '') for a release, or ({}, a plain sentence) when the list cannot be had."""
+    import urllib.request
+    import urllib.error
+    req = urllib.request.Request(editor_checksums_url(tag), headers={
+        'User-Agent': 'MediaMTX-WebEditor/' + CURRENT_VERSION})
+    try:
+        with urllib.request.urlopen(req, timeout=20, context=ctx) as resp:
+            sums = parse_checksums(resp.read(65536).decode('utf-8', 'replace'))
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return {}, (f'Release {tag} has no checksum list ({EDITOR_CHECKSUMS_ASSET}) yet, so the editor cannot '
+                        'check the download. Nothing was changed. A new release gets its list a few minutes '
+                        'after it is published: try again then.')
+        return {}, (f'The checksum list for release {tag} could not be downloaded (HTTP {e.code}). '
+                    'Nothing was changed.')
+    except Exception as e:
+        print(f'WARNING: editor update: checksum list for {tag} not downloaded: {e}', flush=True)
+        return {}, (f'The checksum list for release {tag} could not be downloaded. Nothing was changed. '
+                    'The reason is in the editor log.')
+    if EDITOR_FILE_NAME not in sums:
+        return {}, (f'The checksum list for release {tag} has no entry for {EDITOR_FILE_NAME}. '
+                    'Nothing was changed.')
+    return sums, ''
+
 @app.route('/api/update/apply', methods=['POST'])
 @admin_required
 def apply_update():
@@ -14727,8 +15229,12 @@ def apply_update():
                 return jsonify({'success': False, 'error':
                                 f'The newest release is {ref}, which is not newer than this editor '
                                 f'({CURRENT_VERSION}). Nothing was changed.'}), 400
+            release_sums, sums_problem = fetch_editor_checksums(ref, ctx)
+            if sums_problem:
+                return jsonify({'success': False, 'error': sums_problem}), 400
         else:
             ref = channel
+            release_sums = None  # the dev channel has no list (see EDITOR_CHECKSUMS_ASSET)
         source_url = raw_url_for_ref(ref)
 
         # Step 1: Download the new version
@@ -14738,6 +15244,12 @@ def apply_update():
 
         with urllib.request.urlopen(req, timeout=30, context=ctx) as response:
             new_code = response.read()
+
+        if release_sums is not None and sha256_hex(new_code) != release_sums[EDITOR_FILE_NAME]:
+            print(f'WARNING: editor update refused, the download does not match the checksum of release {ref}', flush=True)
+            return jsonify({'success': False, 'error':
+                            f'The downloaded editor does not match the checksum published with release {ref}. '
+                            'Nothing was changed.'}), 400
 
         if len(new_code) < 1000:
             return jsonify({'success': False, 'error': 'Downloaded file too small, aborting (possible download error)'}), 400
@@ -14807,7 +15319,9 @@ def apply_update():
                 'User-Agent': 'MediaMTX-WebEditor/' + CURRENT_VERSION})
             with urllib.request.urlopen(sreq, timeout=20, context=ctx) as sresp:
                 sidecar_code = sresp.read()
-            if len(sidecar_code) > 500 and b'ST0601' in sidecar_code:
+            if release_sums is not None and sha256_hex(sidecar_code) != release_sums.get(EDITOR_SIDECAR_NAME):
+                print(f'WARNING: {EDITOR_SIDECAR_NAME} not synced: it does not match the checksum of release {ref}', flush=True)
+            elif len(sidecar_code) > 500 and b'ST0601' in sidecar_code:
                 with open(KLV_SIDECAR, 'wb') as sf:
                     sf.write(sidecar_code)
                 os.chmod(KLV_SIDECAR, 0o755)
@@ -16129,10 +16643,23 @@ def schedule_editor_self_restart(delay=1.5):
 # --- End privileged-operation helpers ------------------------------------
 
 
+def _safe_tar_members(tar, dest):
+    """The members of a MediaMTX download that are safe to unpack into dest: plain files and folders whose
+    path stays inside dest. A link, a device file or a path that climbs out ("../x", "/etc/x") is skipped."""
+    root = os.path.realpath(dest)
+    for member in tar.getmembers():
+        if not (member.isfile() or member.isdir()):
+            continue
+        target = os.path.realpath(os.path.join(root, member.name))
+        if target != root and not target.startswith(root + os.sep):
+            continue
+        yield member
+
 @app.route('/api/mediamtx/version/upgrade', methods=['POST'])
 @admin_required
 def upgrade_mediamtx():
     """Upgrade MediaMTX binary - preserves config YAML"""
+    upgrade_work_dir = None  # private folder for the download; removed when this call ends (ops #2845)
     try:
         import urllib.request
         import ssl
@@ -16192,8 +16719,12 @@ def upgrade_mediamtx():
 
         # Step 2: Download new version (service keeps running until the swap)
         print(f"UPGRADE: Downloading {download_url}...", flush=True)
-        tmp_tar = '/tmp/mediamtx_upgrade.tar.gz'
-        tmp_dir = '/tmp/mediamtx_upgrade'
+        # A new folder only this account can enter (mode 700), with a name nobody can guess. The old fixed
+        # names in /tmp let any other user on the box put a link there first and make root write or unpack
+        # into a place of their choice (ops #2845).
+        upgrade_work_dir = tempfile.mkdtemp(prefix='mediamtx_upgrade_')
+        tmp_tar = os.path.join(upgrade_work_dir, 'mediamtx.tar.gz')
+        tmp_dir = os.path.join(upgrade_work_dir, 'unpacked')
         
         req = urllib.request.Request(download_url, headers={
             'User-Agent': 'MediaMTX-WebEditor/' + CURRENT_VERSION
@@ -16231,12 +16762,13 @@ def upgrade_mediamtx():
             f.write(tar_bytes)
 
         # Step 5: Extract binary
-        if os.path.exists(tmp_dir):
-            shutil.rmtree(tmp_dir)
-        os.makedirs(tmp_dir)
-        
+        os.makedirs(tmp_dir, mode=0o700)
+
         with tarfile.open(tmp_tar, 'r:gz') as tar:
-            tar.extractall(tmp_dir)
+            # filter='data' (Python 3.12, and the 3.8-3.11 security releases) is a second guard on top of
+            # _safe_tar_members(): no setuid bits, no owner change.
+            tar.extractall(tmp_dir, members=_safe_tar_members(tar, tmp_dir),
+                           **({'filter': 'data'} if hasattr(tarfile, 'data_filter') else {}))
         
         # Find the mediamtx binary in extracted files
         new_binary = os.path.join(tmp_dir, 'mediamtx')
@@ -16289,9 +16821,7 @@ def upgrade_mediamtx():
         upgrade_marker['binary_backup'] = backup_path
         _json_file_write(UPGRADE_MARKER_FILE, upgrade_marker)
 
-        # Step 9: Clean up
-        os.remove(tmp_tar)
-        shutil.rmtree(tmp_dir)
+        # Step 9: the private download folder is removed in the finally block below.
 
         # Step 10: Start MediaMTX with existing config, and confirm it STAYS up.
         # This has to stand on its own: previously a bad swap was only ever
@@ -16363,6 +16893,9 @@ def upgrade_mediamtx():
         except Exception:
             pass
         return jsonify({'success': False, 'error': str(e)}), 500
+    finally:
+        if upgrade_work_dir:
+            shutil.rmtree(upgrade_work_dir, ignore_errors=True)
 
 @app.route('/api/mediamtx/version/test', methods=['POST'])
 @admin_required
@@ -16737,7 +17270,7 @@ def rollback_mediamtx():
         return jsonify({'success': False, 'error': str(e)}), 500
 
 @app.route('/api/mediamtx/version/rollback/status')
-@login_required
+@admin_api_required
 def rollback_status():
     """Check if a rollback backup is available"""
     try:
@@ -16808,16 +17341,33 @@ GST_RTSPSINK_SO_SHA256 = {
 GST_LOCAL_PLUGIN_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'gst-plugins')
 
 
-def gst_env(base=None):
+# rtspclientsink picks the RTP payloader for AAC by rank, and GStreamer ranks the two
+# MPEG-4 audio payloaders the same (secondary), so the LATM one (rtpmp4apay) wins by name.
+# Its StreamMuxConfig is one MediaMTX 1.22/1.23 cannot read ("unsupported frameLengthType 2"):
+# the far server shows the stream live, but its HLS muxer and recorder crash every 2 seconds
+# (ops #2833). Turning rtpmp4apay off leaves rtpmp4gpay (RFC 3640, MPEG4-GENERIC), the
+# format ffmpeg sends and MediaMTX reads. rtspclientsink 1.20 does not link to a payloader
+# we add ourselves (its pad refuses application/x-rtp), so the rank is the way.
+GST_PUSH_RANK_OVERRIDE = 'rtpmp4apay:NONE'
+
+
+def gst_env(base=None, rfc3640_audio=False):
     """Environment for GStreamer subprocesses, with our plugin dir on the path.
 
     Prepends GST_LOCAL_PLUGIN_DIR to any existing GST_PLUGIN_PATH so a
     system-installed plugin still wins if one is present.
+
+    rfc3640_audio=True (the RTSP remote push only) also turns off the LATM
+    AAC payloader, see GST_PUSH_RANK_OVERRIDE. It is added after any rank list
+    the operator already set, so it applies, and theirs stay.
     """
     env = dict(base or os.environ)
     if os.path.isdir(GST_LOCAL_PLUGIN_DIR):
         existing = env.get('GST_PLUGIN_PATH', '')
         env['GST_PLUGIN_PATH'] = (GST_LOCAL_PLUGIN_DIR + os.pathsep + existing) if existing else GST_LOCAL_PLUGIN_DIR
+    if rfc3640_audio:
+        ranks = env.get('GST_PLUGIN_FEATURE_RANK', '')
+        env['GST_PLUGIN_FEATURE_RANK'] = (ranks + ',' + GST_PUSH_RANK_OVERRIDE) if ranks else GST_PUSH_RANK_OVERRIDE
     return env
 
 DEPS_PACKAGES = {
@@ -16959,7 +17509,7 @@ def _pkg_update_available(pkgs, refresh=False):
 
 
 @app.route('/api/deps/status')
-@login_required
+@admin_api_required
 def deps_status():
     """Report ffmpeg + GStreamer install state, version, KLV-readiness and
     whether a package update is available (from the OS package manager)."""
@@ -17176,7 +17726,7 @@ def deps_update():
 # === THEME ENDPOINTS ===
 
 @app.route('/api/theme/settings')
-@login_required
+@admin_api_required
 def get_theme_settings():
     """Get current theme settings"""
     return jsonify(load_theme())
@@ -17949,7 +18499,7 @@ def api_netbird_disconnect():
         return jsonify({'success': False, 'error': 'Netbird did not disconnect: ' + plain_reason(e) + '. Check that Netbird is installed and running, then try again.'}), 500
 
 @app.route('/api/external-sources')
-@login_required
+@admin_api_required
 def api_list_external_sources():
     """List all configured external sources with their connection status"""
     try:
@@ -18769,7 +19319,7 @@ def shared_hls_proxy(token, subpath):
         return str(e)[:200], 502
 
 @app.route('/api/share-mode')
-@login_required
+@admin_api_required
 def api_share_mode_get():
     """Get per-stream share mode (public = static link, private = token link)."""
     if session.get('role') not in ('admin', 'viewer'):
@@ -18997,42 +19547,69 @@ def api_share_links_revoke():
 
 # === SHAREABLE WATCH LINKS ===
 
-def _watch_stream_impl(stream_name):
-    """Shareable HLS player page - credentials embedded server-side"""
-    # The name is written into the page's HTML and JS below, and the route takes
-    # nested paths (live/drone1), so allow only stream-path characters.
+# One answer for every name the watch page does not play: a stream that is not public,
+# a name that does not exist and a name with a bad shape must look the same.
+WATCH_NOT_FOUND = "Stream not found"
+
+# The file names MediaMTX serves from a stream's HLS folder: playlists (.m3u8), MPEG-TS
+# segments (.ts), and fMP4 init, segments and parts (.mp4, or .mp which it reads as .mp4).
+# To MediaMTX any other last segment is a stream path, so it is not a file of this stream.
+WATCH_HLS_FILE_RE = re.compile(r'^[A-Za-z0-9_~-][A-Za-z0-9_.~-]*\.(m3u8|ts|mp4|mp)$')
+
+
+def watch_allowed(stream_name):
+    """True when this request may watch this stream through /watch/ and /watch-hls/.
+
+    A signed-in console user watches every stream. A visitor with no sign-in watches
+    only a stream whose link sharing is set to Public (the static /watch/ link the
+    console copies; the default is Private, which uses token links). The answer comes
+    from the share-mode file alone, never from MediaMTX, so it is the same whether or
+    not the stream exists or is live.
+    """
     if not is_valid_stream_name(stream_name):
-        return "Stream not found", 404
+        return False
+    if session.get('logged_in'):
+        return True
+    modes = load_share_mode()
+    return isinstance(modes, dict) and modes.get(stream_name) == 'public'
+
+
+def watch_hls_split(subpath):
+    """(stream, file) when subpath is one HLS file directly inside a stream's own folder,
+    else None. The stream is everything before the last slash, so a rule for `live`
+    never covers `live/drone1`."""
+    stream, slash, name = (subpath or '').rpartition('/')
+    if not slash or not WATCH_HLS_FILE_RE.fullmatch(name):
+        return None
+    return stream, name
+
+
+def _watch_stream_impl(stream_name):
+    """Player page for one stream. The video comes from /watch-hls/ on this console."""
+    # The name is written into the page's HTML and JS below, and the route takes
+    # nested paths (live/drone1); watch_allowed() lets only stream-path characters pass.
+    if not watch_allowed(stream_name):
+        return WATCH_NOT_FOUND, 404
     try:
-        # Get HLS viewer credentials
-        cred = get_hlsviewer_credential()
-        if not cred:
-            return "Stream unavailable", 503
-        
-        # Get streaming domain
-        streaming = get_streaming_domain()
-        if is_hls_localhost_bound():
-            stream_url = f"/hls-proxy/{stream_name}/index.m3u8"
-        elif streaming['domain']:
-            stream_url = f"{streaming['protocol']}://{streaming['domain']}:8888/{stream_name}/index.m3u8"
-        else:
-            stream_url = f"http://{request.host.split(':')[0]}:8888/{stream_name}/index.m3u8"
-        
+        stream_url_js = json.dumps(f"/watch-hls/{stream_name}/index.m3u8")
+
         # Load theme for branding
         theme = load_theme()
+        page_title = html_escape(f"{stream_name} - {theme['headerTitle']}")
+        page_subtitle = html_escape(str(theme['subtitle']))
         hls_tuning = hls_player_tuning_js()
 
         return f'''<!DOCTYPE html>
 <html>
 <head>
-    <title>{stream_name} - {theme['headerTitle']}</title>
+    <title>{page_title}</title>
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
     <meta name="apple-mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-status-bar-style" content="black">
     <meta name="mobile-web-app-capable" content="yes">
     <meta name="theme-color" content="#000000">
-    <meta property="og:title" content="{stream_name} - {theme['headerTitle']}">
-    <meta property="og:description" content="Live stream from {theme['subtitle']}">
+    <meta property="og:title" content="{page_title}">
+    <meta property="og:description" content="Live stream from {page_subtitle}">
     <meta property="og:type" content="video.other">
     <script src="/static/hls.min.js"></script>
     <style>
@@ -19058,10 +19635,8 @@ def _watch_stream_impl(stream_name):
     <script>
         const video = document.getElementById('player');
         const errorOverlay = document.getElementById('error-overlay');
-        const streamUrl = '{stream_url}';
-        const username = '{cred["username"]}';
-        const password = '{cred["password"]}';
-        
+        const streamUrl = {stream_url_js};
+
         // Double-tap to fullscreen on mobile
         let lastTap = 0;
         video.addEventListener('touchend', function(e) {{
@@ -19095,12 +19670,7 @@ def _watch_stream_impl(stream_name):
             lastCt = -1;
             lastAdv = Date.now();
             if (Hls.isSupported()) {{
-                const hls = new Hls(Object.assign({{}}, {hls_tuning}, {{
-                    xhrSetup: function(xhr, url) {{
-                        const credentials = btoa(username + ':' + password);
-                        xhr.setRequestHeader('Authorization', 'Basic ' + credentials);
-                    }}
-                }}));
+                const hls = new Hls(Object.assign({{}}, {hls_tuning}));
                 hlsRef = hls;
                 hls.loadSource(streamUrl);
                 hls.attachMedia(video);
@@ -19140,7 +19710,7 @@ def _watch_stream_impl(stream_name):
                 }});
             }}
         }}
-        
+
         startPlayer();
     </script>
 </body>
@@ -19149,18 +19719,39 @@ def _watch_stream_impl(stream_name):
         print(f"ERROR watch page: {e}", flush=True)
         return "Stream unavailable", 503
 
-# Register /watch/ only when the infra-TAK LDAP overlay is NOT present.
+
+def _watch_hls_impl(subpath):
+    """The watch page's video: one HLS file of one stream, read from MediaMTX on this box.
+
+    The browser gets no MediaMTX login. The same rule as the page decides who may read
+    (watch_allowed), and a refusal is the page's own "not found" answer.
+    """
+    parts = watch_hls_split(subpath)
+    if not parts or not watch_allowed(parts[0]):
+        return WATCH_NOT_FOUND, 404
+    try:
+        data, ct = hls_fetch_for_share(subpath, request.query_string)
+    except Exception:
+        # Not live, or MediaMTX is down. No detail: the error text holds the upstream address.
+        return "Stream unavailable", 502
+    r = Response(data, content_type=ct)
+    r.headers['Cache-Control'] = 'no-cache'
+    return r
+
+
+# Register /watch/ and /watch-hls/ only when the infra-TAK LDAP overlay is NOT present.
 # The overlay provides its own visibility-aware /watch/ route; registering both
 # crashes Flask with "View function mapping is overwriting an existing endpoint".
 if not LDAP_OVERLAY_ACTIVE:
     watch_stream = app.route('/watch/<path:stream_name>', endpoint='watch_stream')(_watch_stream_impl)
+    watch_hls = app.route('/watch-hls/<path:subpath>', endpoint='watch_hls')(_watch_hls_impl)
 
 # === END SHAREABLE WATCH LINKS ===
 
 # === DASHBOARD ENDPOINTS ===
 
 @app.route('/api/dashboard/metrics')
-@login_required
+@admin_api_required
 def get_dashboard_metrics():
     """Get all dashboard metrics in one call"""
     try:
@@ -19409,8 +20000,7 @@ def patch_legacy_live_path(config_file=None):
     new_text, changed = strip_legacy_live_path(text)
     if changed:
         backup_config_file('removing the legacy FFmpeg live/ path')
-        with open(config_file, 'w') as f:
-            f.write(new_text)
+        write_config_text_atomic(new_text, config_file)
         print("✓ Removed legacy FFmpeg ~^live/(.+)$ path from mediamtx.yml (no longer needed with MPEG-TS demuxing)")
 
 
@@ -19433,8 +20023,28 @@ def patch_rtsp_demux_default(config_file=None, version=None):
     new_text = add_rtsp_demux_default(text, version or mtx_binary_version())
     if new_text != text:
         backup_config_file('the rtspDemuxMpegts auto-patch')
-        with open(config_file, 'w') as f:
-            f.write(new_text)
+        write_config_text_atomic(new_text, config_file)
+        print("✓ Added rtspDemuxMpegts: true to pathDefaults (MPEG-TS unwrapping for RTSP sources)")
+
+
+def patch_startup_config(config_file=None, version=None):
+    """The two start-up text patches above in ONE write of mediamtx.yml (ops #2635).
+
+    MediaMTX ignores a change that comes within 1 second of its last reload (confwatcher.go,
+    v1.22.1), so two writes back to back can leave it on the config from before the second one.
+    One read, both edits, one atomic write, one reload."""
+    config_file = config_file or CONFIG_FILE
+    with open(config_file, 'r') as f:
+        text = f.read()
+    new_text, removed = strip_legacy_live_path(text)
+    new_text = add_rtsp_demux_default(new_text, version or mtx_binary_version())
+    if new_text == text:
+        return
+    backup_config_file('the start-up auto-patches')
+    write_config_text_atomic(new_text, config_file)
+    if removed:
+        print("✓ Removed legacy FFmpeg ~^live/(.+)$ path from mediamtx.yml (no longer needed with MPEG-TS demuxing)")
+    if 'rtspDemuxMpegts' in new_text and 'rtspDemuxMpegts' not in text:
         print("✓ Added rtspDemuxMpegts: true to pathDefaults (MPEG-TS unwrapping for RTSP sources)")
 
 
@@ -19461,8 +20071,7 @@ if __name__ == '__main__':
         if "ips: ['127.0.0.1']" in content and "::1" not in content:
             content = content.replace("ips: ['127.0.0.1']", "ips: ['127.0.0.1', '::1']", 1)
             backup_config_file('the IPv6 loopback auto-patch')
-            with open(CONFIG_FILE, 'w') as f:
-                f.write(content)
+            write_config_text_atomic(content)
             print("✓ Patched mediamtx.yml: Added IPv6 loopback (::1) to localhost API user")
             # Restart MediaMTX to pick up the change
             mtx_systemctl('restart')
@@ -19470,20 +20079,17 @@ if __name__ == '__main__':
     except Exception as e:
         print(f"Warning: Could not auto-patch IPv6 loopback: {e}")
 
-    # Auto-patch: remove our own old FFmpeg /live re-publish default and its leftovers (ops #1316:
-    # only that exact default; a path the operator wrote is left alone).
+    # Auto-patches, in one write of mediamtx.yml (ops #2635: MediaMTX can read a file that is half
+    # written, and drops a change that comes within 1 second of its last reload):
+    #  - remove our own old FFmpeg /live re-publish default and its leftovers (ops #1316: only that
+    #    exact default; a path the operator wrote is left alone),
+    #  - enable rtspDemuxMpegts under pathDefaults, on MediaMTX versions that have the key (v1.17.0
+    #    and later). Without it, RTSP sources wrapping H264 in MPEG-TS show as "1 track (MPEG-TS)"
+    #    and HLS playback fails.
     try:
-        patch_legacy_live_path()
+        patch_startup_config()
     except Exception as e:
-        print(f"Warning: Could not remove legacy FFmpeg path: {e}")
-
-    # Auto-patch: enable rtspDemuxMpegts under pathDefaults, on MediaMTX versions that have the
-    # key (v1.17.0 and later). Without it, RTSP sources wrapping H264 in MPEG-TS show as
-    # "1 track (MPEG-TS)" and HLS playback fails.
-    try:
-        patch_rtsp_demux_default()
-    except Exception as e:
-        print(f"Warning: Could not add rtspDemuxMpegts: {e}")
+        print(f"Warning: Could not apply the start-up patches to mediamtx.yml: {e}")
 
     # Detect infra-TAK LDAP overlay
     overlay_file = '/opt/mediamtx-webeditor/mediamtx_ldap_overlay.py'

@@ -8,8 +8,8 @@ What these tests hold:
   * the player page exists only for a recording that is on disk, and writes its name escaped;
   * a playback request is answered only for a session id the editor made (uuid4 text) and a plain
     playlist or segment name that is really inside that session's own folder;
-  * a real recording still plays, for a viewer and an admin, with spaces, dots and brackets in the
-    name and from a subfolder, and a second playback works;
+  * a real recording still plays for an admin (the Recordings tab is an admin tab, ops #2819), with
+    spaces, dots and brackets in the name and from a subfolder, and a second playback works;
   * the SRT passphrase toggle and the upgrade test stream write no passphrase value to the log.
 
 Run: python3 -m pytest tests/test_recording_playback_ops2093.py -q   (needs flask, ruamel.yaml, psutil, requests)
@@ -171,7 +171,7 @@ class PlaybackCase(unittest.TestCase):
 
 class PlaybackFiles(PlaybackCase):
     def test_a_file_outside_the_session_folder_is_not_served(self):
-        for role in ('viewer', 'admin'):
+        for role in ('admin',):
             c = self.client(role)
             session_id, _ = self.started_session(c)
             base = f'/api/recordings/hls/{session_id}/clip1.ts/'
@@ -184,7 +184,7 @@ class PlaybackFiles(PlaybackCase):
                     self.assert_refused(c.get(base + tail))
 
     def test_a_name_that_is_not_a_playlist_or_segment_is_404(self):
-        c = self.client('viewer')
+        c = self.client('admin')
         session_id, _ = self.started_session(c)
         folder = self.session_folder(session_id)
         os.makedirs(os.path.join(folder, 'sub'))
@@ -198,7 +198,7 @@ class PlaybackFiles(PlaybackCase):
                 self.assert_refused(r)
 
     def test_a_link_in_the_session_folder_that_points_out_is_404(self):
-        c = self.client('viewer')
+        c = self.client('admin')
         session_id, _ = self.started_session(c)
         os.symlink(self.outside, os.path.join(self.session_folder(session_id), 'index9.ts'))
         r = c.get(f'/api/recordings/hls/{session_id}/clip1.ts/index9.ts')
@@ -210,15 +210,18 @@ class PlaybackFiles(PlaybackCase):
         os.makedirs(elsewhere)
         with open(os.path.join(elsewhere, 'index.m3u8'), 'w') as f:
             f.write(OUTSIDE_TEXT)
-        session_id = str(uuid.uuid4())
+        # A session of the player page (playback is only for those, ops #2819), no playlist asked yet.
+        c = self.client('admin')
+        page = c.get('/api/recordings/play/clip1.ts')
+        session_id = video_src(page.get_data(as_text=True)).split('/')[4]
         os.symlink(elsewhere, self.session_folder(session_id))
-        r = self.client('viewer').get(f'/api/recordings/hls/{session_id}/clip1.ts/index.m3u8')
+        r = c.get(f'/api/recordings/hls/{session_id}/clip1.ts/index.m3u8')
         self.assertEqual(r.status_code, 404)
         self.assert_refused(r)
         self.assertEqual(self.ffmpeg, [], 'ffmpeg was started for a folder that is a link')
 
     def test_a_made_up_session_id_is_404_and_starts_nothing(self):
-        c = self.client('viewer')
+        c = self.client('admin')
         for session_id in ('x', '1', 'abc.def', str(uuid.uuid4()).upper(), str(uuid.uuid4()) + 'a',
                            str(uuid.uuid4()) + '%0a', '..'):
             with self.subTest(session_id=session_id):
@@ -229,13 +232,13 @@ class PlaybackFiles(PlaybackCase):
         self.assertEqual(self.ffmpeg, [], 'ffmpeg was started for a made-up session id')
 
     def test_an_unknown_recording_is_404_and_starts_nothing(self):
-        r = self.client('viewer').get(f'/api/recordings/hls/{uuid.uuid4()}/nope.ts/index.m3u8')
+        r = self.client('admin').get(f'/api/recordings/hls/{uuid.uuid4()}/nope.ts/index.m3u8')
         self.assertEqual(r.status_code, 404)
         self.assertEqual(os.listdir(self.temp), [])
         self.assertEqual(self.ffmpeg, [])
 
     def test_the_session_folder_is_for_the_editor_only(self):
-        session_id, _ = self.started_session(self.client('viewer'))
+        session_id, _ = self.started_session(self.client('admin'))
         self.assertEqual(os.stat(self.session_folder(session_id)).st_mode & 0o077, 0)
 
     def test_signed_out_goes_to_the_login_page(self):
@@ -301,7 +304,7 @@ class PlayerPage(PlaybackCase):
 
 class RealRecordingsStillPlay(PlaybackCase):
     def test_playlist_and_segments_for_each_name_and_role(self):
-        for role in ('viewer', 'admin'):
+        for role in ('admin',):
             for name, folder in RECORDINGS.items():
                 with self.subTest(role=role, name=name):
                     c = self.client(role)
@@ -335,7 +338,7 @@ class RealRecordingsStillPlay(PlaybackCase):
         # The page's Watch button puts the raw name in the URL; a browser sends spaces as %20 and
         # may leave brackets as they are.
         name = 'cam one [Alpha] (north) 2026.12.11.mp4'
-        c = self.client('viewer')
+        c = self.client('admin')
         for url_name in (name.replace(' ', '%20'), quote(name, safe='')):
             with self.subTest(url_name=url_name):
                 page = c.get('/api/recordings/play/' + url_name)
@@ -343,7 +346,7 @@ class RealRecordingsStillPlay(PlaybackCase):
                 self.assertIn('<title>cam one [Alpha] (north) 2026.12.11.mp4</title>', page.get_data(as_text=True))
 
     def test_a_second_playback_gets_its_own_session(self):
-        c = self.client('viewer')
+        c = self.client('admin')
         first, _ = self.started_session(c)
         second, src = self.started_session(c)
         self.assertNotEqual(first, second)
@@ -353,7 +356,7 @@ class RealRecordingsStillPlay(PlaybackCase):
         r.close()
 
     def test_download_still_sends_the_file(self):
-        for role in ('viewer', 'admin'):
+        for role in ('admin',):
             for name in RECORDINGS:
                 with self.subTest(role=role, name=name):
                     r = self.client(role).get('/api/recordings/download/' + quote(name))

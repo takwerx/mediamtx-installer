@@ -190,7 +190,9 @@ def test_login_is_locked_after_repeated_failures(ed):
         assert not s.get('logged_in')
 
 
-def test_lock_also_follows_the_username_across_addresses(ed):
+def test_bad_tries_from_other_addresses_do_not_lock_the_name_for_everyone(ed):
+    """ops #2845 item 3: a few bad tries on a name, from other addresses, must not lock the real user out.
+    The lock is per address, per name+address, and a high per-name ceiling (see test_editor_hardening_ops2845.py)."""
     ed.load_users()
     pw = first_password(ed)
     for i in range(ed.LOGIN_MAX_FAILURES):
@@ -200,7 +202,7 @@ def test_lock_also_follows_the_username_across_addresses(ed):
     c = ed.app.test_client()
     r = c.post('/login', data={'username': 'admin', 'password': pw},
                environ_overrides={'REMOTE_ADDR': '10.9.9.9'})
-    assert r.status_code == 429
+    assert r.status_code == 302
 
 
 def test_behind_a_proxy_one_address_does_not_lock_another(ed):
@@ -262,7 +264,7 @@ def test_lock_expires(ed):
         assert ed.login_wait_seconds('admin', now=1000.0 + ed.LOGIN_WINDOW_SECONDS + 1) == 0
 
 
-def test_a_good_login_clears_the_username_count(ed):
+def test_a_good_login_clears_the_name_and_address_count(ed):
     ed.load_users()
     pw = first_password(ed)
     client = ed.app.test_client()
@@ -270,7 +272,10 @@ def test_a_good_login_clears_the_username_count(ed):
         client.post('/login', data={'username': 'admin', 'password': 'wrong'})
     assert client.post('/login', data={'username': 'admin', 'password': pw}).status_code == 302
     with ed.app.test_request_context('/login'):
-        assert ed._login_failures.get('user:admin') is None
+        pair_keys = [k for k, _limit in ed._login_keys('admin') if k.startswith('userip:')]
+        assert pair_keys
+        for k in pair_keys:
+            assert ed._login_failures.get(k) is None
 
 
 # --- form values reaching mediamtx.yml ----------------------------------------------------
