@@ -20387,8 +20387,9 @@ def add_hlsviewer_user(text, password=None):
 # when the proxy's address is in that server's trusted-proxy list; else it checks the request as
 # localhost. New installs write these lists; a mediamtx.yml from Rocky installer v2.1.7 or older has
 # them all empty, and Update Now replaces only this editor file. So the editor fills them at start,
-# the same lines a new Rocky 9 install has, but only in a file where no list holds an entry: a list
-# that holds one is the installer's or the operator's, and the file is left as it is.
+# the same lines a new Rocky 9 install has, but only in a file where no list holds an entry, or where
+# every list in the file holds exactly these two. Any other entry is the installer's or the
+# operator's, and the file is left as it is.
 TRUSTED_PROXY_KEYS = ('hlsTrustedProxies', 'webrtcTrustedProxies', 'apiTrustedProxies',
                       'metricsTrustedProxies', 'pprofTrustedProxies', 'playbackTrustedProxies')
 TRUSTED_PROXY_VALUE = '["127.0.0.1", "::1"]'
@@ -20421,10 +20422,12 @@ def add_trusted_proxies(text, knows_key=None):
     added: the setting names that were filled or added. note: a line for the log when something was
     not done, else None. A list that is empty (`[]`, no value, null) gets the two addresses on the
     same line (a comment after it stays). A setting that is not in the file is added at the end, but
-    only when `knows_key(name)` says the installed MediaMTX knows it. Not changed at all: a file
-    where any list holds an entry (`[...]` or `- item` lines), or where a list is in a form this does
-    not read (brackets over several lines, a quoted name, a name that is there two times, a plain
-    value): that file is returned as it is."""
+    only when `knows_key(name)` says the installed MediaMTX knows it. That is also done when every
+    list in the file holds exactly the two addresses, so a name an older MediaMTX did not know is
+    added after an update (ops #3026). Not changed at all: a file where a list holds any other entry
+    (`[...]` or `- item` lines), where some lists hold the two addresses and others are empty, or
+    where a list is in a form this does not read (brackets over several lines, a quoted name, a name
+    that is there two times, a plain value): that file is returned as it is."""
     knows_key = knows_key or mtx_binary_knows_key
     lines = text.splitlines(keepends=True)
     where = {}
@@ -20436,6 +20439,7 @@ def add_trusted_proxies(text, knows_key=None):
             if m.group(1):
                 odd.add(m.group(2))
     empty = {}
+    defaults = set()
     for key, idx in where.items():
         if len(idx) > 1 or key in odd:
             odd.add(key)
@@ -20455,9 +20459,13 @@ def add_trusted_proxies(text, knows_key=None):
         elif re.match(r'^\[[ \t]*\]$', value):
             empty[key] = (i, comment)
         elif re.match(r'^\[.*\]$', value):
-            return text, [], None                         # the list holds an entry: not ours to change
+            if sorted(v.strip().strip('"\'') for v in value[1:-1].split(',')) != ['127.0.0.1', '::1']:
+                return text, [], None                     # another entry: not ours to change
+            defaults.add(key)
         else:
             odd.add(key)
+    if defaults and (odd or empty):
+        return text, [], None                             # only some lists are as we write them
     if odd:
         return text, [], ('not changed: %s written in a form the editor does not change. Set each to %s '
                           '(keep your own entries), then restart MediaMTX (ops #2873)'
