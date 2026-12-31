@@ -72,6 +72,52 @@ def add_no_cache_headers(response):
         response.headers['Expires'] = '0'
     return response
 
+# Browser safety headers on every answer (ops #2845, item 4). There is no script-src on purpose: the console is
+# one page with inline scripts and inline handlers, so a script-src would have to allow 'unsafe-inline' and add
+# nothing. These four lines stop the page being framed by another website (clickjacking), a changed <base>,
+# a form that posts to another website, and plug-in content. X-Frame-Options is SAMEORIGIN, not DENY: infra-TAK
+# shows its own /stream-access page in a frame on the same address. The public viewer pages (/shared/...) may be
+# framed by the customer's own website, so they get no frame rule.
+_FRAMEABLE_PREFIXES = ('/shared/', '/shared-hls/', '/shared-whep/')
+
+@app.after_request
+def add_browser_safety_headers(response):
+    response.headers.setdefault('X-Content-Type-Options', 'nosniff')
+    response.headers.setdefault('Referrer-Policy', 'same-origin')
+    if 'text/html' in (response.content_type or ''):
+        framing = '' if request.path.startswith(_FRAMEABLE_PREFIXES) else "frame-ancestors 'self'; "
+        response.headers.setdefault('Content-Security-Policy',
+                                    framing + "base-uri 'self'; form-action 'self'; object-src 'none'")
+        if framing:
+            response.headers.setdefault('X-Frame-Options', 'SAMEORIGIN')
+    return response
+
+def _plain_http_to_open_address():
+    """True when this page came over plain HTTP to an address that is not on a private network (ops #2845, item 4).
+    The sign-in and the password then cross the internet unencrypted. A box on a LAN, over a VPN or on this server
+    itself (private, loopback, link-local and 100.64/10 addresses) is not flagged."""
+    if _request_is_https():
+        return False
+    host = (request.host or '').strip().lower()
+    if host.startswith('['):
+        host = host[1:].split(']', 1)[0]
+    else:
+        host = host.rsplit(':', 1)[0] if host.count(':') == 1 else host
+    if host in ('localhost', ''):
+        return False
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return True  # a name over plain HTTP: it is reached through DNS, so treat it as open
+    return ip.is_global  # private, loopback, link-local, 100.64/10 (VPN) and documentation ranges are not global
+
+@app.context_processor
+def _inject_plain_http_notice():
+    try:
+        return {'plain_http_open': _plain_http_to_open_address()}
+    except Exception:
+        return {'plain_http_open': False}
+
 def _peer_is_loopback():
     """True when the request came from this box (the reverse proxy on the same box, e.g. Caddy)."""
     try:
@@ -2007,6 +2053,21 @@ LOGIN_TEMPLATE = '''
             font-size: 14px;
         }
         
+        .plain-http-notice {
+            background: #4a2a1c;
+            color: #ffc9a0;
+            border: 1px solid #6b3f29;
+            padding: 15px;
+            border-radius: 6px;
+            margin-bottom: 20px;
+            font-size: 14px;
+        }
+
+        .plain-http-notice strong {
+            display: block;
+            margin-bottom: 5px;
+        }
+
         .first-time-notice strong {
             display: block;
             margin-bottom: 5px;
@@ -2084,6 +2145,13 @@ LOGIN_TEMPLATE = '''
         </div>
         {% endif %}
         
+        {% if plain_http_open %}
+        <div class="plain-http-notice">
+            <strong>⚠️ This page is not encrypted</strong>
+            Your password crosses the network in plain text. Set up HTTPS (run the Caddy installer), or open this page over a private network or a VPN.
+        </div>
+        {% endif %}
+
         {% if first_time %}
         <div class="first-time-notice">
             <strong>⚠️ First Time Login</strong>
