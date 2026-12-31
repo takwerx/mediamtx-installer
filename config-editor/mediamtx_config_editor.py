@@ -5,6 +5,10 @@ Drone Video Streaming Infrastructure for Emergency Services
 https://github.com/takwerx/mediamtx-installer
 """
 
+# Version - used by auto-update checker. Keep it up here: consoles up to v2.1.28 read only the first
+# 5,000 characters of a backup to name its version (ops #2994).
+CURRENT_VERSION = "v2.1.30-dev"
+
 from flask import Flask, render_template_string, request, jsonify, redirect, url_for, session, send_file, Response
 from flask.sessions import SecureCookieSessionInterface
 from werkzeug.utils import secure_filename
@@ -159,8 +163,6 @@ def _refuse_cross_site_requests():
         return jsonify({'success': False, 'ok': False, 'error': _CROSS_SITE_MESSAGE}), 403
     return Response(_CROSS_SITE_MESSAGE, status=403, mimetype='text/plain')
 
-# Version - used by auto-update checker
-CURRENT_VERSION = "v2.1.30-dev"
 GITHUB_REPO = "takwerx/mediamtx-installer"
 GITHUB_RAW_URL = f"https://raw.githubusercontent.com/{GITHUB_REPO}/main/config-editor/mediamtx_config_editor.py"
 GITHUB_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
@@ -226,6 +228,23 @@ def set_dev_baseline(h):
         os.chmod(DEV_BASELINE_FILE, 0o600)
     except OSError:
         pass
+
+
+def clear_dev_baseline():
+    """Forget the saved dev baseline. It describes the dev file we last pulled, so it is only true while
+    that file is the one installed. A Rollback or a main-channel update puts another file there: with the
+    baseline left in place, the dev check kept saying "up to date" (ops #2939). With no baseline the dev
+    check offers an update, and the next dev pull records a new one. Never raises: a rollback must not stop
+    because a baseline file could not be removed."""
+    try:
+        os.remove(DEV_BASELINE_FILE)
+        return
+    except FileNotFoundError:
+        return
+    except OSError:
+        pass
+    # Cannot remove it (a folder we may not change): an empty baseline reads the same as none.
+    set_dev_baseline(None)
 
 # --- GitHub "latest release" lookups (ops #1214) -----------------------------
 # GitHub lets an unauthenticated address make 60 API calls an hour. A shared
@@ -2957,6 +2976,18 @@ HTML_TEMPLATE = '''
             {% endif %}
             
             {% if role == 'admin' %}
+            <!-- Open any user notice (ops #2883): shown on every tab while the no-sign-in user is open and nobody chose it -->
+            <div id="open-any-banner" role="alert" style="display: none; margin-bottom: 15px; padding: 14px 16px; border-radius: 6px; background: rgba(180,83,9,0.18); border: 2px solid #f59e0b; font-size: 14px; color: #fde68a;">
+                <strong>⚠️ Anyone can <span id="open-any-what">watch and publish streams</span> on this server with no user name and password.</strong><br>
+                <span style="color: #e5e7eb;">The MediaMTX default file has an open <code>any</code> user. If a person or a camera outside this box uses it on purpose, keep it open. If you did not choose it, close it.
+                Closing stops anyone from reading or publishing without a user name and password. The console, the test stream and your named users keep working.</span>
+                <div style="margin-top: 10px; display: flex; flex-wrap: wrap; gap: 8px;">
+                    <button type="button" class="btn btn-primary" id="open-any-close-btn" onclick="closeOpenAnyUser()">Close it</button>
+                    <button type="button" class="btn btn-secondary" id="open-any-keep-btn" onclick="keepOpenAnyUser()">Keep it open on purpose</button>
+                    <button type="button" class="btn btn-secondary" onclick="showTab('users', event)">Show me in the Users tab</button>
+                </div>
+            </div>
+
             <!-- Dashboard Tab -->
             <div id="dashboard" class="tab-content {% if tab == 'dashboard' %}active{% endif %}">
                 <h2 class="section-title">Server Health Dashboard</h2>
@@ -3108,7 +3139,7 @@ HTML_TEMPLATE = '''
                     <div style="display: flex; align-items: center; justify-content: space-between;">
                         <div>
                             <strong style="font-size: 16px;">⚠️ Public Access (All Streams)</strong>
-                            <p class="help-text" style="margin: 5px 0 0 0;">When enabled, ALL streams viewable without authentication</p>
+                            <p class="help-text" style="margin: 5px 0 0 0;">When on, anyone can watch AND publish ALL streams with no user name and password</p>
                         </div>
                         <label class="switch">
                             <input type="checkbox" id="public-access-toggle" onchange="togglePublicAccess()">
@@ -9307,6 +9338,7 @@ HTML_TEMPLATE = '''
                         }, 2000);
                     }
                     setTimeout(loadPublicAccessStatus, 2000);
+                    setTimeout(loadOpenAnyNotice, 2000);
                 } else {
                     mtxToast('error', 'Public access was not changed. ' + res.error);
                     loadPublicAccessStatus();
@@ -9314,6 +9346,55 @@ HTML_TEMPLATE = '''
             });
         }
         
+        // Open any user notice (ops #2883). Admin pages only: the viewer page has no banner and does not call this.
+        function loadOpenAnyNotice() {
+            fetch('/api/public-access/notice', {credentials: 'same-origin'})
+                .then(r => r.json())
+                .then(data => {
+                    const box = document.getElementById('open-any-banner');
+                    if (!box) return;
+                    if (!data || !data.show) { box.style.display = 'none'; return; }
+                    const what = document.getElementById('open-any-what');
+                    if (what) what.textContent = data.can_publish ? 'watch and publish streams' : 'watch streams';
+                    box.style.display = 'block';
+                })
+                .catch(function() {});
+        }
+
+        function closeOpenAnyUser() {
+            const ask = 'Close the open access?\\n\\n' +
+                'Stops: anyone reading or publishing with no user name and password. A player or camera that uses no sign-in will stop working.\\n' +
+                'Keeps working: this console, the test stream, and every named user.\\n\\n' +
+                'The console saves a backup of mediamtx.yml first, then restarts MediaMTX. If MediaMTX does not start, the old file comes back.';
+            if (!confirm(ask)) return;
+            const btn = document.getElementById('open-any-close-btn');
+            if (btn) btn.disabled = true;
+            const busy = mtxToast('info', 'Closing open access... Restarting MediaMTX...', 90000);
+            mtxSend('/api/public-access/close').then(res => {
+                mtxToastRemove(busy);
+                if (btn) btn.disabled = false;
+                if (res.ok) {
+                    mtxToast('success', (res.data && res.data.message) || 'Open access closed.');
+                } else {
+                    mtxToast('error', 'Open access was not closed. ' + res.error);
+                }
+                loadOpenAnyNotice();
+                loadPublicAccessStatus();
+                if (typeof loadMediaMTXUsers === 'function') { setTimeout(loadMediaMTXUsers, 1500); }
+            });
+        }
+
+        function keepOpenAnyUser() {
+            mtxSend('/api/public-access/keep').then(res => {
+                if (res.ok) {
+                    mtxToast('success', (res.data && res.data.message) || 'Noted.');
+                } else {
+                    mtxToast('error', 'Could not save your choice. ' + res.error);
+                }
+                loadOpenAnyNotice();
+            });
+        }
+
         // Test Stream Viewer Toggle
         function loadTestStreamViewerStatus() {
             fetch('/api/teststream-viewer/status')
@@ -9433,6 +9514,7 @@ HTML_TEMPLATE = '''
             // Stagger status checks to avoid overwhelming the backend
             // (admin tabs only: the viewer page has none of these controls)
             setTimeout(loadPublicAccessStatus, 100);
+            setTimeout(loadOpenAnyNotice, 200);
             setTimeout(loadTestStreamViewerStatus, 300);
             setTimeout(loadSRTPassphraseStatus, 500);
             setTimeout(loadProtocolStatuses, 700);
@@ -13775,15 +13857,24 @@ def toggle_public_access():
         if public_exists:
             start, end = block
             new_lines = lines[:start] + lines[end:]
+            new_text = '\n'.join(new_lines)
+            # Upstream's default file gives its local `any` entry api only; the console's Watch button and the
+            # test stream read and publish through the open entry. Keep them working (ops #2883). Files that
+            # already have those grants (Ubuntu, safe Rocky, infra-TAK) come back unchanged.
+            with_grants = with_localhost_any_grants(new_text.splitlines(True))
+            if with_grants is not None:
+                new_text = ''.join(with_grants)
+            backup_config_file('turning public access off')
             with open(CONFIG_FILE, 'w') as f:
-                f.write('\n'.join(new_lines))
-            
+                f.write(new_text)
+
             # Remove from group metadata
             group_metadata = load_group_metadata()
             if 'any' in group_metadata:
                 del group_metadata['any']
                 save_group_metadata(group_metadata)
-            
+            clear_open_any_note()
+
             restart_warning = mtx_restart_warning()
             return jsonify(with_warning({'success': True, 'enabled': False, 'message': 'Public access disabled'}, restart_warning))
             
@@ -13807,6 +13898,233 @@ def toggle_public_access():
         import traceback
         traceback.print_exc()
         return jsonify({'success': False, 'error': str(e)}), 500
+
+
+# --- The open `any` user from upstream's default mediamtx.yml (ops #2883) --------------------------------
+# A Rocky 9 box that installed with v2.1.7 or older keeps upstream's `any` user: no user name, no password,
+# every address, read and publish. A re-run keeps that file (ops #1315). The console says so on every admin
+# tab and gives two buttons: close it, or keep it open on purpose. Nothing here runs by itself: not at an
+# update, not at start. Only an admin who presses a button changes a user.
+OPEN_ANY_NOTE_FILE = '/opt/mediamtx-webeditor/open_any_user_note.json'
+LOCAL_ANY_GRANTS = ('read', 'publish', 'playback')
+LOOPBACK_IPS = ('127.0.0.1', '::1')
+
+
+def load_open_any_note():
+    try:
+        with open(OPEN_ANY_NOTE_FILE, 'r') as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_open_any_note(username):
+    os.makedirs(os.path.dirname(OPEN_ANY_NOTE_FILE), exist_ok=True)
+    with open(OPEN_ANY_NOTE_FILE, 'w') as f:
+        json.dump({'kept': True, 'by': username or '', 'at': datetime.now().isoformat(timespec='seconds')}, f, indent=2)
+    os.chmod(OPEN_ANY_NOTE_FILE, 0o600)
+
+
+def clear_open_any_note():
+    try:
+        os.remove(OPEN_ANY_NOTE_FILE)
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        print(f'WARNING: could not remove {OPEN_ANY_NOTE_FILE}: {e}', flush=True)
+
+
+def _entry_grants(entry_lines, action):
+    return any(re.match(r'\s*(-\s+)?action:\s*' + action + r'\b', ln) for ln in entry_lines)
+
+
+def open_any_user_notice():
+    """What the admin banner needs: is a no-sign-in `any` user open, what can it do, and did an admin
+    already choose it (the Public Access switch marks it PUBLIC; "Keep it open" writes a note).
+    `show` is true only when the user is open and nobody chose it."""
+    out = {'show': False, 'open': False, 'can_read': False, 'can_publish': False, 'chosen': False}
+    try:
+        with open(CONFIG_FILE, 'r') as f:
+            lines = f.read().split('\n')
+        block = find_public_any_block(lines)
+    except Exception as e:
+        print(f'WARNING: open any user check failed: {e}', flush=True)
+        return out
+    if not block:
+        return out
+    entry = lines[block[0]:block[1]]
+    out['open'] = True
+    out['can_read'] = _entry_grants(entry, 'read')
+    out['can_publish'] = _entry_grants(entry, 'publish')
+    out['chosen'] = bool(load_group_metadata().get('any') == 'PUBLIC' or load_open_any_note().get('kept'))
+    out['show'] = not out['chosen']
+    return out
+
+
+def with_localhost_any_grants(lines):
+    """`lines` (keepends) with the local-only `any` user able to read, publish and play back.
+
+    Upstream's default file gives its 127.0.0.1 `any` entry api, metrics and pprof only. The console's
+    Watch button, the test stream and the box's own ffmpeg read and publish as `any` from 127.0.0.1, and
+    until now the open entry carried that for them. Take the open entry away and they stop. So add one
+    loopback-only entry for the grants that no loopback entry holds yet. A file that has them already
+    (the Ubuntu template, the safe Rocky list) is returned as it is. None when there is no list to add to."""
+    section = find_auth_users_section(lines)
+    if not section:
+        return None
+    key, n, _ = section
+    have = set()
+    i = key + 1
+    while i < n:
+        line = lines[i].rstrip('\n')
+        if not line.lstrip().startswith('- user:'):
+            i += 1
+            continue
+        indent = len(line) - len(line.lstrip())
+        j = i + 1
+        while j < n:
+            nxt = lines[j].rstrip('\n')
+            if nxt.strip() and len(nxt) - len(nxt.lstrip()) <= indent and not nxt.strip().startswith('#'):
+                break
+            j += 1
+        entry = lines[i:j]
+        ips_line = next((ln for ln in entry if ln.strip().startswith('ips:')), '')
+        ips = re.findall(r"[0-9a-fA-F:.]+", ips_line.split(':', 1)[1]) if ips_line else []
+        scoped = any(ln.strip().startswith('path:') and ln.split(':', 1)[1].strip() for ln in entry)
+        if (line.split(':', 1)[1].strip() == 'any' and ips and all(x in LOOPBACK_IPS for x in ips)
+                and not scoped):
+            have |= {a for a in LOCAL_ANY_GRANTS if _entry_grants(entry, a)}
+        i = j
+    missing = [a for a in LOCAL_ANY_GRANTS if a not in have]
+    if not missing:
+        return list(lines)
+    entry = ['- user: any', "  pass: ''", "  ips: ['127.0.0.1', '::1']", '  permissions:']
+    entry += [f'  - action: {a}' for a in missing]
+    return with_auth_user_entry(
+        lines, entry, 'Local console, test stream and ffmpeg (kept when the open any user was closed)')
+
+
+def with_hlsviewer_user(lines):
+    """`lines` (keepends) with a read-only `hlsviewer` user, as the Ubuntu install and the newer Rocky
+    install write it. Returns (lines, added). The console's Watch (HLS) button reads port 8888 from the
+    browser with this sign-in. A Rocky box installed before v2.1.8 has none: it read as the open `any`
+    user, so when that user is closed, Watch (HLS) needs this one. A file that has the user is returned
+    as it is (added False). (lines is None, False) when there is no list to add to."""
+    if any(re.match(r'^\s*-\s*user:\s*["\']?hlsviewer["\']?\s*(#.*)?$', ln.rstrip('\n')) for ln in lines):
+        return list(lines), False
+    alphabet = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'
+    password = ''.join(secrets.choice(alphabet) for _ in range(16))
+    entry = ['- user: hlsviewer', f'  pass: {password}', '  ips: []', '  permissions:', '  - action: read']
+    new_lines = with_auth_user_entry(lines, entry, 'HLS PLAYER (added when the open any user was closed)')
+    return new_lines, new_lines is not None
+
+
+def _any_yaml_problem(text):
+    """None when `text` is a mediamtx.yml with an authInternalUsers list and no open `any` user,
+    else one plain sentence."""
+    try:
+        data = YAML(typ='safe').load(text)
+    except Exception as e:
+        return 'the new file is not valid YAML (' + plain_reason(e) + ')'
+    users = data.get('authInternalUsers') if isinstance(data, dict) else None
+    if not isinstance(users, list) or not users:
+        return 'the new file has no user list'
+    if find_public_any_block(text.splitlines(True)) is not None:
+        return 'the open user is still in the new file'
+    return None
+
+
+def close_open_any_user():
+    """Close the open `any` user. Returns (payload, http_status).
+
+    Order: build the new file in memory and check it; save a backup; write the file; restart MediaMTX and
+    wait for it to stay up; only then clear the PUBLIC mark and the keep note. When any step fails, the old
+    file goes back and MediaMTX restarts on it, so a failed close never leaves the box without its streams."""
+    with open(CONFIG_FILE, 'r') as f:
+        original = f.read()
+    lines = original.splitlines(True)
+    block = find_public_any_block(lines)
+    if not block:
+        clear_open_any_note()
+        return {'success': True, 'closed': False, 'message': 'No open any user was found. Nothing was changed.'}, 200
+    start, end = block
+    first = next((ln for ln in lines[start:end] if ln.lstrip().startswith('- user:')), lines[start])
+    pad = first[:len(first) - len(first.lstrip())]
+    note = f"{pad}# The open any user was removed on {datetime.now().strftime('%Y-%m-%d')}: it let anyone read and publish with no sign-in.\n"
+    new_lines = lines[:start] + [note] + lines[end:]
+    new_lines = with_localhost_any_grants(new_lines)
+    viewer_added = False
+    if new_lines is not None:
+        new_lines, viewer_added = with_hlsviewer_user(new_lines)
+    if new_lines is None:
+        return {'success': False, 'error': 'Could not find the authInternalUsers list in mediamtx.yml, so nothing was changed.'}, 500
+    new_text = ''.join(new_lines)
+    problem = _any_yaml_problem(new_text)
+    if problem:
+        return {'success': False, 'error': f'Nothing was changed, because {problem}.'}, 500
+    backup = backup_config_file('closing the open any user')
+    if not backup:
+        return {'success': False, 'error': 'Could not save a backup of mediamtx.yml, so nothing was changed.'}, 500
+    write_config_text_atomic(new_text)
+    reason = ''
+    try:
+        mtx_restart_checked()
+        up, state = mtx_wait_active(timeout=20, settle=2.0)
+        if not up:
+            reason = f'the service state was "{state}"'
+    except Exception as e:
+        up, reason = False, plain_reason(e)
+    if not up:
+        write_config_text_atomic(original)
+        try:
+            mtx_restart_checked()
+        except Exception as e:
+            print(f'WARNING: MediaMTX did not restart on the old file after a failed close: {e}', flush=True)
+        return {'success': False,
+                'error': (f'MediaMTX did not start with the closed list ({reason}). The old mediamtx.yml is back, '
+                          f'so the access is still open. A copy of the old file is in the Restore list. '
+                          f'Open Service Control and Live Logs to see why.')}, 500
+    metadata = load_group_metadata()
+    if 'any' in metadata:
+        del metadata['any']
+        save_group_metadata(metadata)
+    clear_open_any_note()
+    message = 'Open access closed. MediaMTX was restarted. A backup of the old mediamtx.yml is in the Restore list.'
+    if viewer_added:
+        message += ' A read-only "hlsviewer" sign-in was added for the console\'s Watch button.'
+    return {'success': True, 'closed': True, 'enabled': False, 'viewer_added': viewer_added, 'message': message}, 200
+
+
+@app.route('/api/public-access/notice')
+@admin_api_required
+def get_open_any_notice():
+    """Read-only: the banner asks this on every admin page."""
+    return jsonify(open_any_user_notice())
+
+
+@app.route('/api/public-access/keep', methods=['POST'])
+@admin_api_required
+def keep_open_any_user():
+    """The admin says the open user is on purpose (outside players, cameras). Saves a note. Changes no user."""
+    try:
+        save_open_any_note(session.get('username'))
+        return jsonify({'success': True, 'message': 'Noted. The open access stays and the warning is hidden. The Public Access switch in the Users tab still shows it.'})
+    except Exception as e:
+        print(f'ERROR in keep_open_any_user: {e}', flush=True)
+        return jsonify({'success': False, 'error': str(e)}), 500
+
+
+@app.route('/api/public-access/close', methods=['POST'])
+@admin_api_required
+def close_open_any_user_route():
+    try:
+        payload, status = close_open_any_user()
+        return jsonify(payload), status
+    except Exception as e:
+        print(f'ERROR in close_open_any_user: {e}', flush=True)
+        return jsonify({'success': False, 'error': 'Could not close the open access: ' + plain_reason(e)}), 500
+
 
 @app.route('/api/teststream-viewer/status')
 @admin_api_required
@@ -15306,9 +15624,12 @@ def apply_update():
         # Step 6b: On dev channel, record the pulled file's hash as the baseline so
         # the dashboard reads "up to date" until the dev branch actually moves again
         # (the on-disk file gets mutated by ensure_overlay, so we can't re-hash it).
-        if get_update_channel() == 'dev':
+        if channel == 'dev':
             import hashlib
             set_dev_baseline(hashlib.sha256(new_code).hexdigest())
+        else:
+            # The installed file is a release now, not the dev build the baseline describes (ops #2939)
+            clear_dev_baseline()
 
         # Step 6c: Sync the KLV->CoT sidecar from the same channel branch. The updater
         # only fetches the editor file, but the KLV feature needs klv-to-cot.py present;
@@ -15764,11 +16085,11 @@ def rollback_webeditor():
         # Extract version from backup for response
         restored_version = 'unknown'
         try:
-            # Read a block, not "for line in f": f.tell() inside that loop raises OSError, and the
-            # except below hid it, so the version always stayed "unknown" (ops #1302).
+            # The whole file in one read. "for line in f" with f.tell() raised an OSError that the except
+            # hid (ops #1302), and reading only the first part missed a version line further down (ops #2994).
             with open(backup_path, 'r', errors='replace') as f:
-                head = f.read(5000)
-            found = re.search(r'^[ \t]*CURRENT_VERSION[ \t]*=[ \t]*["\']([^"\'\n]+)["\']', head, re.MULTILINE)
+                text = f.read()
+            found = re.search(r'^[ \t]*CURRENT_VERSION[ \t]*=[ \t]*["\']([^"\'\n]+)["\']', text, re.MULTILINE)
             if found:
                 restored_version = found.group(1).strip()
         except Exception:
@@ -15809,6 +16130,10 @@ def rollback_webeditor():
         # The older file may pin other package versions than the venv holds. Tell it not to try a rebuild
         # that cannot pass (ops #1601). Never stops the rollback.
         venv_refresh_for_rollback(backup_path, restored_version)
+
+        # The saved dev baseline described the file the Rollback just replaced. Without this the dev
+        # channel check said "up to date" while the older file ran (ops #2939). Never stops the rollback.
+        clear_dev_baseline()
 
         # Restart onto the restored file (after the response goes out)
         restarted = schedule_editor_self_restart()
@@ -20027,25 +20352,243 @@ def patch_rtsp_demux_default(config_file=None, version=None):
         print("✓ Added rtspDemuxMpegts: true to pathDefaults (MPEG-TS unwrapping for RTSP sources)")
 
 
-def patch_startup_config(config_file=None, version=None):
-    """The two start-up text patches above in ONE write of mediamtx.yml (ops #2635).
+HLSVIEWER_USER_RE = re.compile(r'(?m)^[ \t]*-[ \t]*user:[ \t]*["\']?hlsviewer["\']?[ \t]*(#.*)?$')
+AUTH_METHOD_RE = re.compile(r'(?m)^authMethod:[ \t]*["\']?([A-Za-z]+)')
+
+
+def add_hlsviewer_user(text, password=None):
+    """mediamtx.yml text with the read-only `hlsviewer` user, when it has none. Else the text as it is.
+
+    The console plays a stream with that sign-in (Watch, share links, /api/hlsviewer-credential). The
+    Ubuntu installer has always written it. The Rocky 9 installer did not until 2.1.29, so a box
+    installed before that has no viewer: Watch stops with "Viewer credential not loaded" and
+    /watch/NAME answers 503 (ops #2849). Same entry as the installers write: read only, no IP limit,
+    a random 16 character password.
+
+    Left alone: a file that has the user (in any quoting), a file that does not use MediaMTX's own user
+    list (authMethod http or jwt: the list is not read, a user there would mean nothing), and a file with no
+    block `authInternalUsers:` list to add to (an operator's own layout: we do not guess).
+    """
+    if HLSVIEWER_USER_RE.search(text):
+        return text
+    method = AUTH_METHOD_RE.search(text)
+    if method and method.group(1) != 'internal':
+        return text
+    if password is None:
+        alphabet = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'
+        password = ''.join(secrets.choice(alphabet) for _ in range(16))
+    entry = ['- user: hlsviewer', f'  pass: {password}', '  ips: []', '  permissions:', '  - action: read']
+    new_lines = with_auth_user_entry(text.splitlines(keepends=True), entry, 'HLS PLAYER')
+    return text if new_lines is None else ''.join(new_lines)
+
+
+# ops #2873: a reverse proxy on this server (the Rocky 9 Caddy setup sends /hls and /webrtc to
+# MediaMTX) reaches MediaMTX from 127.0.0.1. MediaMTX checks the real client (X-Forwarded-For) only
+# when the proxy's address is in that server's trusted-proxy list; else it checks the request as
+# localhost. New installs write these lists; a mediamtx.yml from Rocky installer v2.1.7 or older has
+# them all empty, and Update Now replaces only this editor file. So the editor fills them at start,
+# the same lines a new Rocky 9 install has, but only in a file where no list holds an entry: a list
+# that holds one is the installer's or the operator's, and the file is left as it is.
+TRUSTED_PROXY_KEYS = ('hlsTrustedProxies', 'webrtcTrustedProxies', 'apiTrustedProxies',
+                      'metricsTrustedProxies', 'pprofTrustedProxies', 'playbackTrustedProxies')
+TRUSTED_PROXY_VALUE = '["127.0.0.1", "::1"]'
+_TRUSTED_PROXY_LINE = re.compile(r'''^(["']?)((?:hls|webrtc|api|metrics|pprof|playback)TrustedProxies)["']?[ \t]*:(.*)$''')
+
+
+def mtx_binary_knows_key(key, path=None):
+    """True when the MediaMTX program holds the setting name `key` (Go keeps each field name in the
+    program). MediaMTX refuses a config with a name it does not know, so a missing setting is added
+    only when this is True. Reads the file in blocks; None when it cannot be read."""
+    needle = key.encode()
+    tail = b''
+    try:
+        with open(path or MEDIAMTX_BINARY, 'rb') as f:
+            while True:
+                block = f.read(1 << 20)
+                if not block:
+                    return False
+                if needle in tail + block:
+                    return True
+                tail = block[-(len(needle) - 1):]
+    except OSError:
+        return None
+
+
+def add_trusted_proxies(text, knows_key=None):
+    """mediamtx.yml text with 127.0.0.1 and ::1 in the six trusted-proxy lists, when none of them
+    holds an entry. Returns (text, added, note).
+
+    added: the setting names that were filled or added. note: a line for the log when something was
+    not done, else None. A list that is empty (`[]`, no value, null) gets the two addresses on the
+    same line (a comment after it stays). A setting that is not in the file is added at the end, but
+    only when `knows_key(name)` says the installed MediaMTX knows it. Not changed at all: a file
+    where any list holds an entry (`[...]` or `- item` lines), or where a list is in a form this does
+    not read (brackets over several lines, a quoted name, a name that is there two times, a plain
+    value): that file is returned as it is."""
+    knows_key = knows_key or mtx_binary_knows_key
+    lines = text.splitlines(keepends=True)
+    where = {}
+    odd = set()
+    for i, line in enumerate(lines):
+        m = _TRUSTED_PROXY_LINE.match(line.rstrip('\r\n'))
+        if m:
+            where.setdefault(m.group(2), []).append(i)
+            if m.group(1):
+                odd.add(m.group(2))
+    empty = {}
+    for key, idx in where.items():
+        if len(idx) > 1 or key in odd:
+            odd.add(key)
+            continue
+        i = idx[0]
+        rest = _TRUSTED_PROXY_LINE.match(lines[i].rstrip('\r\n')).group(3)
+        m = re.match(r'^(.*?)(?:(?<![^ \t])(#.*))?$', rest)     # YAML: a comment starts at a # after a space
+        value, comment = m.group(1).strip(), m.group(2) or ''
+        if value in ('', 'null', '~'):
+            nxt = next((l for l in lines[i + 1:] if l.strip() and not l.lstrip().startswith('#')), '')
+            if re.match(r'^[ \t]*-([ \t]|$)', nxt.rstrip('\r\n')):
+                return text, [], None                     # `- item` lines: the list holds an entry
+            if nxt[:1] in (' ', '\t'):
+                odd.add(key)
+            else:
+                empty[key] = (i, comment)
+        elif re.match(r'^\[[ \t]*\]$', value):
+            empty[key] = (i, comment)
+        elif re.match(r'^\[.*\]$', value):
+            return text, [], None                         # the list holds an entry: not ours to change
+        else:
+            odd.add(key)
+    if odd:
+        return text, [], ('not changed: %s written in a form the editor does not change. Set each to %s '
+                          '(keep your own entries), then restart MediaMTX (ops #2873)'
+                          % (', '.join(k for k in TRUSTED_PROXY_KEYS if k in odd), TRUSTED_PROXY_VALUE))
+    added = []
+    for key, (i, comment) in empty.items():
+        end = lines[i][len(lines[i].rstrip('\r\n')):]
+        lines[i] = '%s: %s%s%s' % (key, TRUSTED_PROXY_VALUE, ('  ' + comment) if comment else '', end)
+        added.append(key)
+    missing = [k for k in TRUSTED_PROXY_KEYS if k not in where]
+    known = {k: knows_key(k) for k in missing}
+    unknown = [k for k in missing if known[k] is not True]
+    new = [k for k in missing if known[k] is True]
+    if new:
+        if lines and not lines[-1].endswith('\n'):
+            lines[-1] += '\n'
+        lines.append('\n# Added by the MediaMTX web editor: requests that come through a reverse proxy on this\n'
+                     '# server (Caddy) are checked as the real client, not as localhost.\n')
+        lines += ['%s: %s\n' % (k, TRUSTED_PROXY_VALUE) for k in new]
+        added += new
+    note = None
+    if any(known[k] is None for k in unknown):
+        note = ('not added: %s (could not read the MediaMTX program to check that it knows %s) (ops #2873)'
+                % (', '.join(unknown), 'it' if len(unknown) == 1 else 'them'))
+    elif unknown:
+        note = ('not added: %s (this MediaMTX does not know %s; update MediaMTX, then restart the editor) (ops #2873)'
+                % (', '.join(unknown), 'it' if len(unknown) == 1 else 'them'))
+    added = [k for k in TRUSTED_PROXY_KEYS if k in added]
+    return ''.join(lines), added, note
+
+
+# ops #2916: the console's Active Streams list reads the MediaMTX API on this server. Upstream's file,
+# which Rocky installer v2.1.7 and older kept, has `api: false` and an API address that is open to all
+# addresses. Nothing listens, so Active Streams says "connection refused". A new install has the API
+# on and on this server only. Update Now replaces only this editor file, so the editor does the same
+# at start, but only in that exact state: API off and address open. An operator who set a local address
+# or turned the API on is not touched. The port is the one the file already has (no port is written
+# here: infra-TAK edits this file by exact text, ops #1501).
+_API_KEY_LINE = re.compile(r'''^(["']?)(api|apiAddress)["']?[ \t]*:(.*)$''')
+_API_OPEN_ADDRESS = re.compile(r'^(?::|0\.0\.0\.0:|\[::\]:)(\d{1,5})$')
+_YAML_VALUE_COMMENT = re.compile(r'^(.*?)(?:(?<![^ \t])(#.*))?$')
+
+
+def enable_local_api(text):
+    """mediamtx.yml text with the MediaMTX API on and on this server only, when it is off and its
+    address is open to all addresses. Returns (text, address, note).
+
+    address: the new `127.0.0.1:PORT` (PORT is the port the file had), or None when nothing changed.
+    note: a line for the log when the API is off but the file is in a form this does not read
+    (a quoted name, a name two times, no address), else None. Not changed: API on, an address on
+    this server or on one named interface, no `api` line."""
+    lines = text.splitlines(keepends=True)
+    found = {'api': [], 'apiAddress': []}
+    for i, line in enumerate(lines):
+        m = _API_KEY_LINE.match(line.rstrip('\r\n'))
+        if m:
+            found[m.group(2)].append((i, m))
+
+    def only(key):
+        hits = found[key]
+        return hits[0] if len(hits) == 1 and not hits[0][1].group(1) else None
+
+    def split(m):
+        value, comment = _YAML_VALUE_COMMENT.match(m.group(3)).groups()
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in '"\'':
+            value = value[1:-1]
+        return value, comment or ''
+
+    api = only('api')
+    if api is None:
+        return text, None, None
+    if split(api[1])[0].lower() not in ('no', 'false'):
+        return text, None, None                          # the API is on (or a value we do not know)
+    addr = only('apiAddress')
+    if addr is None:
+        return text, None, ('not changed: the API is off and apiAddress is missing or written in a form the editor '
+                            'does not change. Set `api: true` and `apiAddress: 127.0.0.1:PORT` (the port your '
+                            'file has), then restart MediaMTX (ops #2916)')
+    value, addr_comment = split(addr[1])
+    m = _API_OPEN_ADDRESS.match(value)
+    if not m or not 1 <= int(m.group(1)) <= 65535:
+        return text, None, None                          # already on this server or one interface: the operator's choice
+    api_comment = split(api[1])[1]
+    new_address = '127.0.0.1:' + m.group(1)
+    for (i, _), key, new_value, comment in ((api, 'api', 'true', api_comment),
+                                            (addr, 'apiAddress', new_address, addr_comment)):
+        end = lines[i][len(lines[i].rstrip('\r\n')):]
+        lines[i] = '%s: %s%s%s' % (key, new_value, ('  ' + comment) if comment else '', end)
+    return ''.join(lines), new_address, None
+
+
+def patch_startup_config(config_file=None, version=None, knows_key=None):
+    """The start-up text patches above in ONE write of mediamtx.yml (ops #2635).
 
     MediaMTX ignores a change that comes within 1 second of its last reload (confwatcher.go,
     v1.22.1), so two writes back to back can leave it on the config from before the second one.
-    One read, both edits, one atomic write, one reload."""
+    One read, every edit, one atomic write, one reload."""
     config_file = config_file or CONFIG_FILE
     with open(config_file, 'r') as f:
         text = f.read()
     new_text, removed = strip_legacy_live_path(text)
     new_text = add_rtsp_demux_default(new_text, version or mtx_binary_version())
+    new_text, proxies, proxy_note = add_trusted_proxies(new_text, knows_key)
+    if proxy_note:
+        print(f"WARNING: trusted proxy settings in mediamtx.yml {proxy_note}", flush=True)
+    new_text, api_address, api_note = enable_local_api(new_text)
+    if api_note:
+        print(f"WARNING: the MediaMTX API setting in mediamtx.yml {api_note}", flush=True)
+    with_viewer = add_hlsviewer_user(new_text)
+    viewer_added = with_viewer != new_text
+    new_text = with_viewer
     if new_text == text:
         return
     backup_config_file('the start-up auto-patches')
     write_config_text_atomic(new_text, config_file)
+    if viewer_added:
+        print("✓ Added the read-only hlsviewer user to mediamtx.yml (the console's Watch button and share links sign in with it)")
     if removed:
         print("✓ Removed legacy FFmpeg ~^live/(.+)$ path from mediamtx.yml (no longer needed with MPEG-TS demuxing)")
     if 'rtspDemuxMpegts' in new_text and 'rtspDemuxMpegts' not in text:
         print("✓ Added rtspDemuxMpegts: true to pathDefaults (MPEG-TS unwrapping for RTSP sources)")
+    if proxies:
+        print("✓ Added 127.0.0.1 and ::1 to the trusted proxy settings of mediamtx.yml (%s), the same as a new "
+              "install has. A request through a reverse proxy on this server (Caddy) is now checked as the real "
+              "client, not as localhost; a viewer or sender with no user and password there now needs one "
+              "(ops #2873)" % ', '.join(proxies), flush=True)
+    if api_address:
+        print("✓ Turned on the MediaMTX API for this server only (api: true, apiAddress: %s), the same as a new "
+              "install has. The console's Active Streams list needs it. Only programs on this server can reach it "
+              "(ops #2916)" % api_address, flush=True)
 
 
 if __name__ == '__main__':
@@ -20086,6 +20629,8 @@ if __name__ == '__main__':
     #  - enable rtspDemuxMpegts under pathDefaults, on MediaMTX versions that have the key (v1.17.0
     #    and later). Without it, RTSP sources wrapping H264 in MPEG-TS show as "1 track (MPEG-TS)"
     #    and HLS playback fails.
+    #  - fill the six trusted-proxy lists when none holds an entry, as a new install has them (ops #2873:
+    #    Update Now replaces only this file, so an old Rocky 9 config does not get them otherwise).
     try:
         patch_startup_config()
     except Exception as e:
